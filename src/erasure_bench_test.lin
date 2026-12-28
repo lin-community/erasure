@@ -1,0 +1,96 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BenchFill(n: I64, seed: U8) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var state = seed as U32 * 1664525u32 + 1013904223u32
+	var i: I64 = 0
+	for i < n {
+		state = state * 1664525u32 + 1013904223u32
+		out.Push(((state >> 16u32) & 0xFFu32) as U8)
+		i += 1
+	}
+	out
+}
+
+fun BenchMakeShards(total: I64, shardLen: I64) -> List[List[U8]] {
+	let out = List[List[U8]].WithCapacity(total)
+	var i: I64 = 0
+	for i < total {
+		out.Push(BenchFill(shardLen, (i * 29 + 7) as U8))
+		i += 1
+	}
+	out
+}
+
+fun BenchViews(shards: List[List[U8]]) -> List[Slice[U8]] {
+	let out = List[Slice[U8]].WithCapacity(shards.Len())
+	var i: I64 = 0
+	for i < shards.Len() {
+		out.Push(shards[i].AsSlice())
+		i += 1
+	}
+	out
+}
+
+@Bench
+fun BenchEncode_4_2_64KB(b: ^testing.Bench) {
+	let enc = match RsEncoder.New(4, 2) {
+		.Ok(e) => e
+		.Err(_) => panic "encoder init failed"
+	}
+	let shards = BenchMakeShards(6, 65536)
+	let views = BenchViews(shards)
+	b.SetBytes(4 * 65536)
+	b.Iter { =>
+		_ = enc.Encode(views.AsSlice())
+		b.Keep(shards[4][0])
+	}
+}
+
+@Bench
+fun BenchEncode_10_4_64KB(b: ^testing.Bench) {
+	let enc = match RsEncoder.New(10, 4) {
+		.Ok(e) => e
+		.Err(_) => panic "encoder init failed"
+	}
+	let shards = BenchMakeShards(14, 65536)
+	let views = BenchViews(shards)
+	b.SetBytes(10 * 65536)
+	b.Iter { =>
+		_ = enc.Encode(views.AsSlice())
+		b.Keep(shards[10][0])
+	}
+}
+
+@Bench
+fun BenchReconstruct_10_4_4Lost_64KB(b: ^testing.Bench) {
+	let enc = match RsEncoder.New(10, 4) {
+		.Ok(e) => e
+		.Err(_) => panic "encoder init failed"
+	}
+	let shards = BenchMakeShards(14, 65536)
+	let views = BenchViews(shards)
+	_ = enc.Encode(views.AsSlice())
+	let present: List[Bool] = [
+		false, false, false, false, true, true, true, true, true, true, true, true, true, true,
+	]
+	b.SetBytes(10 * 65536)
+	b.Iter { =>
+		_ = enc.Reconstruct(views.AsSlice(), present.AsSlice())
+		b.Keep(shards[0][0])
+	}
+}
+
+@Bench
+fun BenchXorFec_1KB(b: ^testing.Bench) {
+	let packets = BenchMakeShards(8, 1024)
+	let views = BenchViews(packets)
+	let parityOut = BenchFill(FEC_HEADER_LEN + FEC_PARITY_LEN_PREFIX + 1024, 0u8)
+	b.SetBytes(8 * 1024)
+	b.Iter { =>
+		_ = XorFecEncodeParityInto(1u16, views.AsSlice(), parityOut.AsSlice())
+		b.Keep(parityOut[FEC_HEADER_LEN + FEC_PARITY_LEN_PREFIX])
+	}
+}

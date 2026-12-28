@@ -1,0 +1,165 @@
+//! GC-managed `RsEncoder` wrapper over the zero-GC Cauchy Reed-Solomon kernel in `rs.lin`.
+//! Supports any `1 <= dataShards`, `1 <= parityShards`, `dataShards + parityShards <= 255`.
+//!
+//! SECURITY WARNING: Relies on `gf256` lookup tables. Strictly for public
+//! erasure-coded data streams — NEVER for cryptographic secrets.
+@file:When(BuildTarget.HAS_GC)
+
+/// Systematic Reed-Solomon encoder/decoder over `GF(2^8)`.
+pub struct RsEncoder {
+	dataShards: I64
+	parityShards: I64
+	totalShards: I64
+	parityRows: List[U8]
+}
+
+def RsEncoder {
+	/// Creates a new systematic Reed-Solomon encoder for `dataShards + parityShards <= 255`.
+	pub fun New(dataShards: I64, parityShards: I64) -> RsEncoder ! ErasureError {
+		try ValidateShardConfig(dataShards, parityShards)
+		let total = dataShards + parityShards
+		let matrixLen = parityShards * dataShards
+		let parityRows = List[U8].WithCapacity(matrixLen)
+		var p: I64 = 0
+		for p < parityShards {
+			var d: I64 = 0
+			for d < dataShards {
+				parityRows.Push(CauchyEntry(parityShards, p, d))
+				d += 1
+			}
+			p += 1
+		}
+		.Ok(RsEncoder{
+			dataShards: dataShards
+			parityShards: parityShards
+			totalShards: total
+			parityRows: parityRows
+		})
+	}
+
+	pub fun DataShards(self) -> I64 {
+		self.dataShards
+	}
+
+	pub fun ParityShards(self) -> I64 {
+		self.parityShards
+	}
+
+	pub fun TotalShards(self) -> I64 {
+		self.totalShards
+	}
+
+	/// Returns the Cauchy encoding coefficient for `(parityIdx, dataIdx)`.
+	pub fun ParityCoeff(self, parityIdx: I64, dataIdx: I64) -> U8 {
+		self.parityRows[parityIdx * self.dataShards + dataIdx]
+	}
+
+	/// Encodes parity shards `shards[k .. k+m]` from data shards `shards[0 .. k]`.
+	/// Zero heap allocations. All shards must have identical length.
+	pub fun Encode(self, shards: Slice[Slice[U8]]) -> Unit ! ErasureError {
+		let shardLen = try ValidateShards(shards, self.totalShards)
+		EncodeParityRows(self.parityRows.AsSlice(), self.dataShards, self.parityShards, shards, shardLen)
+		.Ok(.())
+	}
+
+	/// Returns `true` iff all parity shards match the encoded data shards.
+	/// Zero heap allocations.
+	pub fun Verify(self, shards: Slice[Slice[U8]]) -> Bool ! ErasureError {
+		let shardLen = try ValidateShards(shards, self.totalShards)
+		.Ok(VerifyParityRows(self.parityRows.AsSlice(), self.dataShards, self.parityShards, shards, shardLen))
+	}
+
+	/// Reconstructs all missing data and parity shards in-place using any `>= k`
+	/// present shards marked `true` in `present`.
+	/// Uses zero heap allocations when `dataShards <= 32`.
+	pub fun Reconstruct(self, shards: Slice[Slice[U8]], present: Slice[Bool]) -> Unit ! ErasureError {
+		let shardLen = try ValidateShards(shards, self.totalShards)
+		if present.Len() != self.totalShards {
+			return .Err(NewError(.ShardCountMismatch, "erasure: present mask length must equal dataShards + parityShards"))
+		}
+		var presentCount: I64 = 0
+		var i: I64 = 0
+		for i < self.totalShards {
+			if present[i] {
+				presentCount += 1
+			}
+			i += 1
+		}
+		if presentCount < self.dataShards {
+			return .Err(NewError(.NotEnoughShards, "erasure: not enough shards to reconstruct"))
+		}
+		if presentCount == self.totalShards {
+			return .Ok(.())
+		}
+
+		if self.dataShards <= RS_STACK_MAX_K {
+			let ok = ReconstructStack(
+				self.parityRows.AsSlice(),
+				self.dataShards,
+				self.parityShards,
+				shards,
+				present,
+				shardLen,
+			)
+			if !ok {
+				return .Err(NewError(.SingularMatrix, "erasure: Cauchy submatrix inversion failed"))
+			}
+			return .Ok(.())
+		}
+
+		// Heap fallback for large `dataShards > 32` (up to 254).
+		let k = self.dataShards
+		let sel = List[I64].WithCapacity(k)
+		let missingData = List[I64].WithCapacity(k)
+		let missingParity = List[I64].WithCapacity(self.parityShards)
+		i = 0
+		for i < self.totalShards {
+			if present[i] {
+				if sel.Len() < k {
+					sel.Push(i)
+				}
+			} else if i < k {
+				missingData.Push(i)
+			} else {
+				missingParity.Push(i - k)
+			}
+			i += 1
+		}
+
+		if missingData.Len() > 0 {
+			let kk = k * k
+			let sub = List[U8].WithCapacity(kk)
+			let invSub = List[U8].WithCapacity(kk)
+			var z: I64 = 0
+			for z < kk {
+				sub.Push(0u8)
+				invSub.Push(0u8)
+				z += 1
+			}
+			BuildSubMatrix(self.parityRows.AsSlice(), k, sel.AsSlice(), sub.AsSlice())
+			if !InvertMatrixGf256(sub.AsSlice(), invSub.AsSlice(), k) {
+				return .Err(NewError(.SingularMatrix, "erasure: Cauchy submatrix inversion failed"))
+			}
+			ReconstructMissingData(
+				invSub.AsSlice(),
+				k,
+				shards,
+				sel.AsSlice(),
+				missingData.AsSlice(),
+				missingData.Len(),
+				shardLen,
+			)
+		}
+		if missingParity.Len() > 0 {
+			ReconstructMissingParity(
+				self.parityRows.AsSlice(),
+				k,
+				shards,
+				missingParity.AsSlice(),
+				missingParity.Len(),
+				shardLen,
+			)
+		}
+		.Ok(.())
+	}
+}

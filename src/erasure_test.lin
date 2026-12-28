@@ -1,0 +1,630 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun FillPattern(buf: Slice[U8], seed: U8) {
+	var state = seed as U32 * 1664525u32 + 1013904223u32
+	var i: I64 = 0
+	for i < buf.Len() {
+		state = state * 1664525u32 + 1013904223u32
+		buf[i] = ((state >> 16u32) & 0xFFu32) as U8
+		i += 1
+	}
+}
+
+fun MakeZeroBuf(n: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(0u8)
+		i += 1
+	}
+	out
+}
+
+fun CloneBuf(src: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(src.Len())
+	var i: I64 = 0
+	for i < src.Len() {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+fun SlicesEq(a: Slice[U8], b: Slice[U8]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun IsErrKind[T](res: T ! ErasureError, expected: ErasureErrorKind) -> Bool {
+	match res {
+		.Ok(_) => false
+		.Err(e) => e.kind == expected
+	}
+}
+
+fun IsOk[T](res: T ! ErasureError) -> Bool {
+	match res {
+		.Ok(_) => true
+		.Err(_) => false
+	}
+}
+
+fun MakeShardSet(total: I64, shardLen: I64, seed: U8) -> List[List[U8]] {
+	let shards = List[List[U8]].WithCapacity(total)
+	var i: I64 = 0
+	for i < total {
+		let b = MakeZeroBuf(shardLen)
+		FillPattern(b.AsSlice(), (seed as I64 + i * 37) as U8)
+		shards.Push(b)
+		i += 1
+	}
+	shards
+}
+
+fun ShardViews(shards: List[List[U8]]) -> List[Slice[U8]] {
+	let views = List[Slice[U8]].WithCapacity(shards.Len())
+	var i: I64 = 0
+	for i < shards.Len() {
+		views.Push(shards[i].AsSlice())
+		i += 1
+	}
+	views
+}
+
+@Test
+fun TestGf256AxiomsAndExhaustiveMul(t: ^testing.Test) {
+	// Check inverse for all 255 non-zero elements and 0 -> 0.
+	t.Equal(GfInv(0u8), 0u8)
+	var a: I64 = 1
+	for a < 256 {
+		let au = a as U8
+		let inv = GfInv(au)
+		t.Equal(GfMul(au, inv), 1u8)
+		t.Equal(GfMulRef(au, inv), 1u8)
+		let expIdx = GF_LOG[a] as I64
+		t.Equal(GF_EXP[expIdx], au)
+		t.Equal(GF_EXP[expIdx + 255], au)
+		let divSelf = GfDiv(au, au)
+		match divSelf {
+			.Ok(v) => t.Equal(v, 1u8)
+			.Err(_) => t.Assert(false)
+		}
+		a += 1
+	}
+
+	// Division by zero returns error.
+	t.Assert(IsErrKind(GfDiv(42u8, 0u8), .InvalidShardConfig))
+
+	// Exhaustive 256 x 256 multiplication table check vs Russian peasant reference.
+	a = 0
+	for a < 256 {
+		let au = a as U8
+		var b: I64 = 0
+		for b < 256 {
+			let bu = b as U8
+			let expected = GfMulRef(au, bu)
+			let got = GfMul(au, bu)
+			t.Equal(got, expected)
+			// Commutativity.
+			t.Equal(GfMul(bu, au), got)
+			// Division round-trip for non-zero b.
+			if b != 0 {
+				t.Equal(GfDivUnchecked(got, bu), au)
+			}
+			b += 1
+		}
+		a += 1
+	}
+
+	// Associativity and distributivity across dense grid.
+	let samples: Array[U8, 12] = [
+		0u8, 1u8, 2u8, 3u8, 7u8, 0x1Bu8, 0x53u8, 0x80u8, 0xA5u8, 0xC3u8, 0xFEu8, 0xFFu8,
+	]
+	for x in samples {
+		for y in samples {
+			for z in samples {
+				t.Equal(GfMul(GfMul(x, y), z), GfMul(x, GfMul(y, z)))
+				t.Equal(GfMul(x, GfAdd(y, z)), GfAdd(GfMul(x, y), GfMul(x, z)))
+				t.Equal(GfAdd(GfAdd(x, y), z), GfAdd(x, GfAdd(y, z)))
+				t.Equal(GfSub(GfAdd(x, y), y), x)
+			}
+		}
+	}
+}
+
+@Test
+fun TestGf256SliceLengthsAndUnaligned(t: ^testing.Test) {
+	let lengths: Array[I64, 14] = [0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 4096]
+	let coeffs: Array[U8, 6] = [0u8, 1u8, 2u8, 0x53u8, 0x80u8, 0xFFu8]
+	let offsets: Array[I64, 4] = [0, 1, 3, 7]
+
+	for n in lengths {
+		let srcBase = MakeZeroBuf(n + 8)
+		let dstBase = MakeZeroBuf(n + 8)
+		FillPattern(srcBase.AsSlice(), 19u8)
+		FillPattern(dstBase.AsSlice(), 73u8)
+
+		for off in offsets {
+			let src = srcBase.AsSlice()[off..off + n]
+			let origDst = dstBase.AsSlice()[off..off + n]
+			for c in coeffs {
+				let gotMul = CloneBuf(origDst)
+				MulSlice(gotMul.AsSlice(), src, c)
+
+				let gotAdd = CloneBuf(origDst)
+				MulAddSlice(gotAdd.AsSlice(), src, c)
+
+				var i: I64 = 0
+				for i < n {
+					let prod = GfMulRef(c, src[i])
+					t.Equal(gotMul[i], prod)
+					t.Equal(gotAdd[i], origDst[i] ^ prod)
+					i += 1
+				}
+			}
+
+			// XorSlice check.
+			let gotXor = CloneBuf(origDst)
+			XorSlice(gotXor.AsSlice(), src)
+			var i: I64 = 0
+			for i < n {
+				t.Equal(gotXor[i], origDst[i] ^ src[i])
+				i += 1
+			}
+		}
+	}
+}
+
+fun CheckRsRecoveryCase(t: ^testing.Test, enc: RsEncoder, orig: List[List[U8]], shardLen: I64, lost: Slice[I64]) {
+	let total = enc.TotalShards()
+	let work = List[List[U8]].WithCapacity(total)
+	let present = List[Bool].WithCapacity(total)
+	var i: I64 = 0
+	for i < total {
+		work.Push(CloneBuf(orig[i].AsSlice()))
+		present.Push(true)
+		i += 1
+	}
+	i = 0
+	for i < lost.Len() {
+		let idx = lost[i]
+		present[idx] = false
+		let sl = work[idx].AsSlice()
+		var b: I64 = 0
+		for b < shardLen {
+			sl[b] = 0xAAu8 // overwrite with garbage to prove full reconstruction
+			b += 1
+		}
+		i += 1
+	}
+	let r = enc.Reconstruct(ShardViews(work).AsSlice(), present.AsSlice())
+	t.Assert(IsOk(r))
+	let v = enc.Verify(ShardViews(work).AsSlice())
+	match v {
+		.Ok(ok) => t.Assert(ok)
+		.Err(_) => t.Assert(false)
+	}
+	i = 0
+	for i < total {
+		t.Assert(SlicesEq(work[i].AsSlice(), orig[i].AsSlice()))
+		i += 1
+	}
+}
+
+fun CheckAllLoseMCombinations(t: ^testing.Test, enc: RsEncoder, shardLen: I64) {
+	let total = enc.TotalShards()
+	let m = enc.ParityShards()
+	let orig = MakeShardSet(total, shardLen, (total * 7 + shardLen) as U8)
+	let encRes = enc.Encode(ShardViews(orig).AsSlice())
+	t.Assert(IsOk(encRes))
+	match enc.Verify(ShardViews(orig).AsSlice()) {
+		.Ok(ok) => t.Assert(ok)
+		.Err(_) => t.Assert(false)
+	}
+
+	let lost = List[I64].WithCapacity(m)
+	var i: I64 = 0
+	for i < m {
+		lost.Push(i)
+		i += 1
+	}
+
+	var done = false
+	for !done {
+		CheckRsRecoveryCase(t, enc, orig, shardLen, lost.AsSlice())
+		// Next lexicographical combination of size `m` from `0..total`.
+		var pos = m - 1
+		for pos >= 0 && lost[pos] == pos + total - m {
+			pos -= 1
+		}
+		if pos < 0 {
+			done = true
+		} else {
+			lost[pos] = lost[pos] + 1
+			var j = pos + 1
+			for j < m {
+				lost[j] = lost[j - 1] + 1
+				j += 1
+			}
+		}
+	}
+}
+
+@Test
+fun TestRsAllCombinationsAndLengths(t: ^testing.Test) {
+	let lengths: Array[I64, 11] = [0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 4096]
+	let configsK: Array[I64, 4] = [4, 6, 10, 16]
+	let configsM: Array[I64, 4] = [2, 3, 4, 4]
+
+	var ci: I64 = 0
+	for ci < 4 {
+		let k = configsK[ci]
+		let m = configsM[ci]
+		let encRes = RsEncoder.New(k, m)
+		let enc = match encRes {
+			.Ok(e) => e
+			.Err(_) => {
+				t.Assert(false)
+				return
+			}
+		}
+		for slen in lengths {
+			let orig = MakeShardSet(k + m, slen, (k * 13 + m + slen) as U8)
+			t.Assert(IsOk(enc.Encode(ShardViews(orig).AsSlice())))
+			match enc.Verify(ShardViews(orig).AsSlice()) {
+				.Ok(ok) => t.Assert(ok)
+				.Err(_) => t.Assert(false)
+			}
+
+			// All `m` data shards lost.
+			let lostData = List[I64].WithCapacity(m)
+			var j: I64 = 0
+			for j < m {
+				lostData.Push(j)
+				j += 1
+			}
+			CheckRsRecoveryCase(t, enc, orig, slen, lostData.AsSlice())
+
+			// All `m` parity shards lost.
+			let lostParity = List[I64].WithCapacity(m)
+			j = 0
+			for j < m {
+				lostParity.Push(k + j)
+				j += 1
+			}
+			CheckRsRecoveryCase(t, enc, orig, slen, lostParity.AsSlice())
+
+			// Mixed data + parity lost.
+			let lostMixed = List[I64].WithCapacity(m)
+			j = 0
+			for j < m {
+				if j % 2 == 0 {
+					lostMixed.Push(j)
+				} else {
+					lostMixed.Push(k + j / 2)
+				}
+				j += 1
+			}
+			CheckRsRecoveryCase(t, enc, orig, slen, lostMixed.AsSlice())
+		}
+		ci += 1
+	}
+
+	// Exhaustive C(k+m, m) combination tests for (4,2)=15, (6,3)=84, (10,4)=1001.
+	match RsEncoder.New(4, 2) {
+		.Ok(enc) => CheckAllLoseMCombinations(t, enc, 33)
+		.Err(_) => t.Assert(false)
+	}
+	match RsEncoder.New(6, 3) {
+		.Ok(enc) => CheckAllLoseMCombinations(t, enc, 33)
+		.Err(_) => t.Assert(false)
+	}
+	match RsEncoder.New(10, 4) {
+		.Ok(enc) => CheckAllLoseMCombinations(t, enc, 17)
+		.Err(_) => t.Assert(false)
+	}
+
+	// Sliding burst-4 loss across every position for (16, 4) at 33B.
+	match RsEncoder.New(16, 4) {
+		.Ok(enc) => {
+			let orig = MakeShardSet(20, 33, 91u8)
+			t.Assert(IsOk(enc.Encode(ShardViews(orig).AsSlice())))
+			var start: I64 = 0
+			for start <= 16 {
+				let lost: Array[I64, 4] = [start, start + 1, start + 2, start + 3]
+				CheckRsRecoveryCase(t, enc, orig, 33, lost.AsSlice())
+				start += 1
+			}
+		}
+		.Err(_) => t.Assert(false)
+	}
+}
+
+@Test
+fun TestRsErrorsCorruptionAndLargeHeapPath(t: ^testing.Test) {
+	// Invalid configs.
+	t.Assert(IsErrKind(RsEncoder.New(0, 2), .InvalidShardConfig))
+	t.Assert(IsErrKind(RsEncoder.New(4, 0), .InvalidShardConfig))
+	t.Assert(IsErrKind(RsEncoder.New(-1, 2), .InvalidShardConfig))
+	t.Assert(IsErrKind(RsEncoder.New(200, 56), .InvalidShardConfig))
+	t.Assert(IsOk(RsEncoder.New(254, 1)))
+
+	let enc = match RsEncoder.New(4, 2) {
+		.Ok(e) => e
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	let shards = MakeShardSet(6, 64, 5u8)
+	t.Assert(IsOk(enc.Encode(ShardViews(shards).AsSlice())))
+
+	// Wrong shard count.
+	let views = ShardViews(shards)
+	let shortViews = views.AsSlice()[0..5]
+	t.Assert(IsErrKind(enc.Encode(shortViews), .ShardCountMismatch))
+	t.Assert(IsErrKind(enc.Verify(shortViews), .ShardCountMismatch))
+
+	// Mismatched shard size.
+	let badShards = MakeShardSet(6, 64, 5u8)
+	badShards[3] = MakeZeroBuf(63)
+	t.Assert(IsErrKind(enc.Encode(ShardViews(badShards).AsSlice()), .ShardSizeMismatch))
+
+	// Losing m + 1 shards fails with NotEnoughShards.
+	let present: Array[Bool, 6] = [false, false, false, true, true, true]
+	t.Assert(IsErrKind(enc.Reconstruct(ShardViews(shards).AsSlice(), present.AsSlice()), .NotEnoughShards))
+
+	// Wrong present mask length.
+	let shortMask: Array[Bool, 5] = [true, true, true, true, true]
+	t.Assert(IsErrKind(enc.Reconstruct(ShardViews(shards).AsSlice(), shortMask.AsSlice()), .ShardCountMismatch))
+
+	// Verify detects single-byte corruption.
+	let corrupt = CloneBuf(shards[4].AsSlice())
+	corrupt[17] = corrupt[17] ^ 0x01u8
+	let saved = shards[4]
+	shards[4] = corrupt
+	match enc.Verify(ShardViews(shards).AsSlice()) {
+		.Ok(ok) => t.Assert(!ok)
+		.Err(_) => t.Assert(false)
+	}
+	shards[4] = saved
+
+	// Large k > 32 heap matrix inversion fallback: (40, 4).
+	let bigEnc = match RsEncoder.New(40, 4) {
+		.Ok(e) => e
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	let bigOrig = MakeShardSet(44, 65, 29u8)
+	t.Assert(IsOk(bigEnc.Encode(ShardViews(bigOrig).AsSlice())))
+	let bigLost: Array[I64, 4] = [0, 13, 27, 39]
+	CheckRsRecoveryCase(t, bigEnc, bigOrig, 65, bigLost.AsSlice())
+}
+
+@Test
+fun TestFecHeaderValidation(t: ^testing.Test) {
+	let buf: Array[U8, 8] = Array.Zero()
+	let hdr = FecHeader{
+		magic: FEC_MAGIC_RS
+		groupId: 0x1234u16
+		index: 5u8
+		totalData: 10u8
+		totalParity: 4u8
+		origLen: 1200u16
+	}
+	t.Assert(IsOk(EncodeFecHeader(hdr, buf.AsSlice())))
+	match DecodeFecHeader(buf.AsSlice()) {
+		.Ok(got) => {
+			t.Equal(got.magic, FEC_MAGIC_RS)
+			t.Equal(got.groupId, 0x1234u16)
+			t.Equal(got.index, 5u8)
+			t.Equal(got.totalData, 10u8)
+			t.Equal(got.totalParity, 4u8)
+			t.Equal(got.origLen, 1200u16)
+		}
+		.Err(_) => t.Assert(false)
+	}
+
+	// Destination buffer too small.
+	let small: Array[U8, 7] = Array.Zero()
+	t.Assert(IsErrKind(EncodeFecHeader(hdr, small.AsSlice()), .BufferTooSmall))
+	// Truncated decode.
+	t.Assert(IsErrKind(DecodeFecHeader(small.AsSlice()), .InvalidPacket))
+
+	// Bad magic.
+	let badMagic = CloneBuf(buf.AsSlice())
+	badMagic[0] = 0x99u8
+	t.Assert(IsErrKind(DecodeFecHeader(badMagic.AsSlice()), .InvalidPacket))
+
+	// XOR magic with parity > 1 rejected.
+	let badXor = CloneBuf(buf.AsSlice())
+	badXor[0] = FEC_MAGIC_XOR
+	badXor[5] = 2u8
+	t.Assert(IsErrKind(DecodeFecHeader(badXor.AsSlice()), .InvalidPacket))
+
+	// Out-of-range index.
+	let badIdx = CloneBuf(buf.AsSlice())
+	badIdx[3] = 14u8
+	t.Assert(IsErrKind(DecodeFecHeader(badIdx.AsSlice()), .InvalidPacket))
+
+	// Oversized origLen.
+	let tooBig = CloneBuf(buf.AsSlice())
+	tooBig[6] = 0xFFu8
+	tooBig[7] = 0xFFu8
+	t.Assert(IsErrKind(DecodeFecHeader(tooBig.AsSlice()), .PacketTooLarge))
+}
+
+@Test
+fun TestXorFecRecoveryAndErrors(t: ^testing.Test) {
+	let lens: Array[I64, 9] = [0, 1, 7, 8, 15, 16, 17, 33, 1400]
+	let packets = List[List[U8]].WithCapacity(lens.Len())
+	let views = List[Slice[U8]].WithCapacity(lens.Len())
+	var i: I64 = 0
+	for i < lens.Len() {
+		let p = MakeZeroBuf(lens[i])
+		FillPattern(p.AsSlice(), (11 + i * 23) as U8)
+		packets.Push(p)
+		views.Push(p.AsSlice())
+		i += 1
+	}
+
+	let framed = match XorFecEncode(0xBEEFu16, views.AsSlice()) {
+		.Ok(f) => f
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(framed.Len(), lens.Len() + 1)
+
+	// Lose every single packet (each data packet AND the parity packet) one by one.
+	var dropIdx: I64 = 0
+	for dropIdx < framed.Len() {
+		let recv = List[Slice[U8]].WithCapacity(framed.Len() - 1)
+		i = 0
+		for i < framed.Len() {
+			if i != dropIdx {
+				recv.Push(framed[i].AsSlice())
+			}
+			i += 1
+		}
+		match XorFecRecover(0xBEEFu16, lens.Len(), recv.AsSlice()) {
+			.Ok(rec) => {
+				t.Equal(rec.Len(), lens.Len())
+				i = 0
+				for i < lens.Len() {
+					t.Assert(SlicesEq(rec[i].AsSlice(), packets[i].AsSlice()))
+					i += 1
+				}
+			}
+			.Err(_) => t.Assert(false)
+		}
+		dropIdx += 1
+	}
+
+	// Losing 2 packets fails.
+	let recvTooFew = List[Slice[U8]].WithCapacity(framed.Len() - 2)
+	i = 2
+	for i < framed.Len() {
+		recvTooFew.Push(framed[i].AsSlice())
+		i += 1
+	}
+	t.Assert(IsErrKind(XorFecRecover(0xBEEFu16, lens.Len(), recvTooFew.AsSlice()), .NotEnoughShards))
+
+	// Wrong groupId rejected.
+	t.Assert(IsErrKind(XorFecRecover(0x1234u16, lens.Len(), ShardViews(framed).AsSlice()), .GroupMismatch))
+
+	// Duplicate index rejected.
+	let dup = List[Slice[U8]].WithCapacity(2)
+	dup.Push(framed[0].AsSlice())
+	dup.Push(framed[0].AsSlice())
+	t.Assert(IsErrKind(XorFecRecover(0xBEEFu16, lens.Len(), dup.AsSlice()), .DuplicateIndex))
+
+	// Truncated payload rejected.
+	let truncList = List[Slice[U8]].WithCapacity(1)
+	let last = framed[framed.Len() - 1].AsSlice()
+	truncList.Push(last[0..last.Len() - 1])
+	t.Assert(IsErrKind(XorFecRecover(0xBEEFu16, lens.Len(), truncList.AsSlice()), .InvalidPacket))
+}
+
+@Test
+fun TestRsPacketFecBurstLoss15To25Percent(t: ^testing.Test) {
+	// k = 12 data packets, m = 4 parity packets (25% loss tolerance), variable sizes including 0B.
+	let lens: Array[I64, 12] = [0, 1, 7, 16, 17, 32, 63, 128, 255, 512, 1024, 1380]
+	let packets = List[List[U8]].WithCapacity(12)
+	let views = List[Slice[U8]].WithCapacity(12)
+	var i: I64 = 0
+	for i < 12 {
+		let p = MakeZeroBuf(lens[i])
+		FillPattern(p.AsSlice(), (31 + i * 17) as U8)
+		packets.Push(p)
+		views.Push(p.AsSlice())
+		i += 1
+	}
+
+	let framed = match RsPacketFecEncode(0x0042u16, views.AsSlice(), 4) {
+		.Ok(f) => f
+		.Err(_) => {
+			t.Assert(false)
+			return
+		}
+	}
+	t.Equal(framed.Len(), 16)
+
+	// Burst loss of 4 consecutive data packets (25% loss).
+	let recvBurst = List[Slice[U8]].WithCapacity(12)
+	i = 0
+	for i < 16 {
+		if i < 4 || i >= 8 {
+			recvBurst.Push(framed[i].AsSlice())
+		}
+		i += 1
+	}
+	match RsPacketFecRecover(0x0042u16, 12, 4, recvBurst.AsSlice()) {
+		.Ok(rec) => {
+			t.Equal(rec.Len(), 12)
+			i = 0
+			for i < 12 {
+				t.Assert(SlicesEq(rec[i].AsSlice(), packets[i].AsSlice()))
+				i += 1
+			}
+		}
+		.Err(_) => t.Assert(false)
+	}
+
+	// Mixed 4-packet loss (including the 0-byte packet at index 0, max packet at index 11, and 2 parities).
+	let recvMixed = List[Slice[U8]].WithCapacity(12)
+	i = 0
+	for i < 16 {
+		if i != 0 && i != 11 && i != 12 && i != 15 {
+			recvMixed.Push(framed[i].AsSlice())
+		}
+		i += 1
+	}
+	match RsPacketFecRecover(0x0042u16, 12, 4, recvMixed.AsSlice()) {
+		.Ok(rec) => {
+			i = 0
+			for i < 12 {
+				t.Assert(SlicesEq(rec[i].AsSlice(), packets[i].AsSlice()))
+				i += 1
+			}
+		}
+		.Err(_) => t.Assert(false)
+	}
+
+	// Losing 5 packets (> 4 parity) fails cleanly.
+	let recvTooFew = List[Slice[U8]].WithCapacity(11)
+	i = 5
+	for i < 16 {
+		recvTooFew.Push(framed[i].AsSlice())
+		i += 1
+	}
+	t.Assert(IsErrKind(RsPacketFecRecover(0x0042u16, 12, 4, recvTooFew.AsSlice()), .NotEnoughShards))
+
+	// Corrupt parity length consistency rejected.
+	let badParity = CloneBuf(framed[12].AsSlice())
+	badParity[7] = badParity[7] ^ 0x01u8
+	let badRecv = List[Slice[U8]].WithCapacity(12)
+	badRecv.Push(badParity.AsSlice())
+	i = 1
+	for i < 16 {
+		if i < 12 || i == 13 {
+			badRecv.Push(framed[i].AsSlice())
+		}
+		i += 1
+	}
+	t.Assert(IsErrKind(RsPacketFecRecover(0x0042u16, 12, 4, badRecv.AsSlice()), .InvalidPacket))
+}

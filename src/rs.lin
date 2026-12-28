@@ -1,0 +1,415 @@
+//! Systematic Reed-Solomon (`k + m`) zero-GC core over `GF(2^8)` using a
+//! Cauchy parity matrix (`C[p][d] = 1 / (p ^ (m + d))`).
+//!
+//! Every function in this file is `@file:NoGC` and compiles cleanly under `--bare`.
+//! For ergonomic `List`-backed `RsEncoder` APIs on GC targets, see `rs_gc.lin`.
+//!
+//! SECURITY WARNING: Relies on `gf256` lookup tables. Strictly for public
+//! erasure-coded data streams — NEVER for cryptographic secrets.
+@file:NoGC
+
+import core.mem
+
+/// L1-cache-friendly chunk size (bytes) for blocked encoding and reconstruction.
+const RS_CHUNK_SIZE: I64 = 4096
+
+/// Maximum `dataShards` supported by the zero-allocation stack-matrix fast path.
+const RS_STACK_MAX_K: I64 = 32
+
+/// Maximum total shards (`k + m <= 255` in GF(2^8) with distinct Cauchy coordinates).
+pub const RS_MAX_TOTAL_SHARDS: I64 = 255
+
+/// Validates `(dataShards, parityShards)` against `GF(2^8)` Cauchy MDS bounds.
+pub fun ValidateShardConfig(dataShards: I64, parityShards: I64) -> Unit ! ErasureError {
+	if dataShards < 1 || parityShards < 1 {
+		return .Err(NewError(.InvalidShardConfig, "erasure: dataShards and parityShards must both be >= 1"))
+	}
+	if dataShards > RS_MAX_TOTAL_SHARDS || parityShards > RS_MAX_TOTAL_SHARDS ||
+			RS_MAX_TOTAL_SHARDS - dataShards < parityShards {
+		return .Err(NewError(.InvalidShardConfig, "erasure: dataShards + parityShards must be <= 255"))
+	}
+	.Ok(.())
+}
+
+/// Returns the Cauchy matrix entry `C[parityIdx][dataIdx] = 1 / (parityIdx ^ (m + dataIdx))`.
+@Inline
+pub fun CauchyEntry(parityShards: I64, parityIdx: I64, dataIdx: I64) -> U8 {
+	let x = parityIdx as U8
+	let y = (parityShards + dataIdx) as U8
+	GfInv(x ^ y)
+}
+
+/// Populates a caller-provided flat `m * k` Cauchy parity matrix without allocating.
+pub fun BuildCauchyMatrixInto(dataShards: I64, parityShards: I64, out: Slice[U8]) -> Unit ! ErasureError {
+	try ValidateShardConfig(dataShards, parityShards)
+	let needed = parityShards * dataShards
+	if out.Len() < needed {
+		return .Err(NewError(.BufferTooSmall, "erasure: Cauchy matrix destination buffer too small"))
+	}
+	var p: I64 = 0
+	for p < parityShards {
+		let rowOff = p * dataShards
+		var d: I64 = 0
+		for d < dataShards {
+			out[rowOff + d] = CauchyEntry(parityShards, p, d)
+			d += 1
+		}
+		p += 1
+	}
+	.Ok(.())
+}
+
+/// Inverts an `n × n` matrix in-place via Gauss-Jordan elimination over `GF(2^8)`.
+/// `mat` is destroyed and `inv` receives `mat^-1`. Both must have length >= `n * n`.
+pub fun InvertMatrixGf256(mat: Slice[U8], inv: Slice[U8], n: I64) -> Bool {
+	if n < 1 || mat.Len() < n * n || inv.Len() < n * n {
+		return false
+	}
+	var r: I64 = 0
+	for r < n {
+		let rowOff = r * n
+		var c: I64 = 0
+		for c < n {
+			inv[rowOff + c] = if r == c { 1u8 } else { 0u8 }
+			c += 1
+		}
+		r += 1
+	}
+
+	var col: I64 = 0
+	for col < n {
+		var pivot = col
+		for pivot < n && mat[pivot * n + col] == 0u8 {
+			pivot += 1
+		}
+		if pivot == n {
+			return false
+		}
+		if pivot != col {
+			let aOff = col * n
+			let bOff = pivot * n
+			var j: I64 = 0
+			for j < n {
+				let tm = mat[aOff + j]
+				mat[aOff + j] = mat[bOff + j]
+				mat[bOff + j] = tm
+				let ti = inv[aOff + j]
+				inv[aOff + j] = inv[bOff + j]
+				inv[bOff + j] = ti
+				j += 1
+			}
+		}
+
+		let diagOff = col * n
+		let pivotVal = mat[diagOff + col]
+		if pivotVal != 1u8 {
+			let scale = GfInv(pivotVal)
+			let mRow = mat[diagOff..diagOff + n]
+			let iRow = inv[diagOff..diagOff + n]
+			MulSlice(mRow, mRow, scale)
+			MulSlice(iRow, iRow, scale)
+		}
+
+		var row: I64 = 0
+		for row < n {
+			if row != col {
+				let rowOff = row * n
+				let factor = mat[rowOff + col]
+				if factor != 0u8 {
+					let mDst = mat[rowOff..rowOff + n]
+					let mSrc = mat[diagOff..diagOff + n]
+					let iDst = inv[rowOff..rowOff + n]
+					let iSrc = inv[diagOff..diagOff + n]
+					MulAddSlice(mDst, mSrc, factor)
+					MulAddSlice(iDst, iSrc, factor)
+				}
+			}
+			row += 1
+		}
+		col += 1
+	}
+	true
+}
+
+/// Validates that `shards` has length `total` and every shard has identical length.
+pub fun ValidateShards(shards: Slice[Slice[U8]], total: I64) -> I64 ! ErasureError {
+	if shards.Len() != total {
+		return .Err(NewError(.ShardCountMismatch, "erasure: shard count does not match dataShards + parityShards"))
+	}
+	let shardLen = shards[0].Len()
+	var i: I64 = 1
+	for i < total {
+		if shards[i].Len() != shardLen {
+			return .Err(NewError(.ShardSizeMismatch, "erasure: all shards must have identical length"))
+		}
+		i += 1
+	}
+	.Ok(shardLen)
+}
+
+/// Zero-GC cache-blocked parity encoding helper using a flat `m * k` Cauchy matrix.
+pub fun EncodeParityRows(parityRows: Slice[U8], k: I64, m: I64, shards: Slice[Slice[U8]], shardLen: I64) {
+	if shardLen == 0 {
+		return
+	}
+	var off: I64 = 0
+	for off < shardLen {
+		let rem = shardLen - off
+		let chunk = if rem < RS_CHUNK_SIZE {
+			rem
+		} else {
+			RS_CHUNK_SIZE
+		}
+		let end = off + chunk
+		var p: I64 = 0
+		for p < m {
+			let pOff = p * k
+			let dst = shards[k + p][off..end]
+			let c0 = parityRows[pOff]
+			let src0 = shards[0][off..end]
+			MulSlice(dst, src0, c0)
+			var d: I64 = 1
+			for d < k {
+				let c = parityRows[pOff + d]
+				let src = shards[d][off..end]
+				MulAddSlice(dst, src, c)
+				d += 1
+			}
+			p += 1
+		}
+		off = end
+	}
+}
+
+/// Zero-GC cache-blocked reconstruction of selected missing rows from `sel[0..k)`
+/// using the pre-inverted `k × k` decoding matrix `invSub`.
+pub fun ReconstructMissingData(
+	invSub: Slice[U8],
+	k: I64,
+	shards: Slice[Slice[U8]],
+	sel: Slice[I64],
+	missingData: Slice[I64],
+	missingCount: I64,
+	shardLen: I64,
+) {
+	if missingCount == 0 || shardLen == 0 {
+		return
+	}
+	var off: I64 = 0
+	for off < shardLen {
+		let rem = shardLen - off
+		let chunk = if rem < RS_CHUNK_SIZE {
+			rem
+		} else {
+			RS_CHUNK_SIZE
+		}
+		let end = off + chunk
+		var mi: I64 = 0
+		for mi < missingCount {
+			let d = missingData[mi]
+			let rowOff = d * k
+			let dst = shards[d][off..end]
+			let src0 = shards[sel[0]][off..end]
+			MulSlice(dst, src0, invSub[rowOff])
+			var j: I64 = 1
+			for j < k {
+				let c = invSub[rowOff + j]
+				if c != 0u8 {
+					let src = shards[sel[j]][off..end]
+					MulAddSlice(dst, src, c)
+				}
+				j += 1
+			}
+			mi += 1
+		}
+		off = end
+	}
+}
+
+/// Zero-GC cache-blocked recomputation of missing parity shards from complete data shards.
+pub fun ReconstructMissingParity(
+	parityRows: Slice[U8],
+	k: I64,
+	shards: Slice[Slice[U8]],
+	missingParity: Slice[I64],
+	missingCount: I64,
+	shardLen: I64,
+) {
+	if missingCount == 0 || shardLen == 0 {
+		return
+	}
+	var off: I64 = 0
+	for off < shardLen {
+		let rem = shardLen - off
+		let chunk = if rem < RS_CHUNK_SIZE {
+			rem
+		} else {
+			RS_CHUNK_SIZE
+		}
+		let end = off + chunk
+		var mi: I64 = 0
+		for mi < missingCount {
+			let p = missingParity[mi]
+			let pOff = p * k
+			let dst = shards[k + p][off..end]
+			let src0 = shards[0][off..end]
+			MulSlice(dst, src0, parityRows[pOff])
+			var d: I64 = 1
+			for d < k {
+				let src = shards[d][off..end]
+				MulAddSlice(dst, src, parityRows[pOff + d])
+				d += 1
+			}
+			mi += 1
+		}
+		off = end
+	}
+}
+
+/// Builds the `k × k` submatrix of `[I_k ; C]` corresponding to row indices `sel[0..k)`.
+pub fun BuildSubMatrix(parityRows: Slice[U8], k: I64, sel: Slice[I64], sub: Slice[U8]) {
+	var r: I64 = 0
+	for r < k {
+		let srcRow = sel[r]
+		let dstOff = r * k
+		if srcRow < k {
+			var c: I64 = 0
+			for c < k {
+				sub[dstOff + c] = if c == srcRow { 1u8 } else { 0u8 }
+				c += 1
+			}
+		} else {
+			let pOff = (srcRow - k) * k
+			var c: I64 = 0
+			for c < k {
+				sub[dstOff + c] = parityRows[pOff + c]
+				c += 1
+			}
+		}
+		r += 1
+	}
+}
+
+/// Zero-allocation stack-matrix reconstruction fast path for `dataShards <= 32`.
+pub fun ReconstructStack(
+	parityRows: Slice[U8],
+	k: I64,
+	m: I64,
+	shards: Slice[Slice[U8]],
+	present: Slice[Bool],
+	shardLen: I64,
+) -> Bool {
+	var sel: Array[I64, 32] = Array.Zero()
+	var missingData: Array[I64, 32] = Array.Zero()
+	var missingParity: Array[I64, 255] = Array.Zero()
+	var selCount: I64 = 0
+	var missDataCount: I64 = 0
+	var missParityCount: I64 = 0
+	let total = k + m
+
+	var i: I64 = 0
+	for i < total {
+		if present[i] {
+			if selCount < k {
+				sel[selCount] = i
+				selCount += 1
+			}
+		} else if i < k {
+			missingData[missDataCount] = i
+			missDataCount += 1
+		} else {
+			missingParity[missParityCount] = i - k
+			missParityCount += 1
+		}
+		i += 1
+	}
+
+	if missDataCount > 0 {
+		let sub: Array[U8, 1024] = Array.Zero()
+		let invSub: Array[U8, 1024] = Array.Zero()
+		let kk = k * k
+		let subSl = sub.AsSlice()[0..kk]
+		let invSl = invSub.AsSlice()[0..kk]
+		let selSl = sel.AsSlice()[0..k]
+		BuildSubMatrix(parityRows, k, selSl, subSl)
+		if !InvertMatrixGf256(subSl, invSl, k) {
+			return false
+		}
+		ReconstructMissingData(
+			invSl,
+			k,
+			shards,
+			selSl,
+			missingData.AsSlice()[0..missDataCount],
+			missDataCount,
+			shardLen,
+		)
+	}
+	if missParityCount > 0 {
+		ReconstructMissingParity(
+			parityRows,
+			k,
+			shards,
+			missingParity.AsSlice()[0..missParityCount],
+			missParityCount,
+			shardLen,
+		)
+	}
+	true
+}
+
+/// Zero-GC verification of parity shards against data shards using a stack chunk buffer.
+pub fun VerifyParityRows(parityRows: Slice[U8], k: I64, m: I64, shards: Slice[Slice[U8]], shardLen: I64) -> Bool {
+	if shardLen == 0 {
+		return true
+	}
+	let scratch: Array[U8, 4096] = Array.Zero()
+	var off: I64 = 0
+	for off < shardLen {
+		let rem = shardLen - off
+		let chunk = if rem < RS_CHUNK_SIZE {
+			rem
+		} else {
+			RS_CHUNK_SIZE
+		}
+		let end = off + chunk
+		let tmp = scratch.AsSlice()[0..chunk]
+		var p: I64 = 0
+		for p < m {
+			let pOff = p * k
+			let src0 = shards[0][off..end]
+			MulSlice(tmp, src0, parityRows[pOff])
+			var d: I64 = 1
+			for d < k {
+				let src = shards[d][off..end]
+				MulAddSlice(tmp, src, parityRows[pOff + d])
+				d += 1
+			}
+			let actual = shards[k + p][off..end]
+			if !BytesEqual(tmp, actual) {
+				return false
+			}
+			p += 1
+		}
+		off = end
+	}
+	true
+}
+
+fun BytesEqual(a: Slice[U8], b: Slice[U8]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	let n = a.Len()
+	if n == 0 {
+		return true
+	}
+	fixed (a) {
+		fixed (b) {
+			unsafe {
+				// SAFETY: Both slices are pinned and have identical length `n`.
+				mem.Equal(a.AsPtr(), b.AsPtr(), n)
+			}
+		}
+	}
+}

@@ -1,0 +1,165 @@
+//! Zero-GC packet-level FEC wire header and single-parity XOR encoder core.
+//! Compiles cleanly under `--bare`. For allocating `List`-returning helpers,
+//! see `fec_gc.lin`.
+//!
+//! Wire format uses a fixed 8-byte big-endian header:
+//! - byte `0`:     `magic` (`0xE5` = XOR FEC, `0xE6` = RS FEC)
+//! - bytes `1..3`: `groupId` (`U16` BE)
+//! - byte `3`:     `index` (`0 .. totalData + totalParity - 1`)
+//! - byte `4`:     `totalData` (`1 .. 254`)
+//! - byte `5`:     `totalParity` (`1 .. 254`, `totalData + totalParity <= 255`)
+//! - bytes `6..8`: `origLen` (`U16` BE, `0 .. FEC_MAX_PAYLOAD`)
+//!
+//! Data packets carry `[8B header][payload (origLen bytes)]`.
+//! Parity packets carry `[8B header (origLen = maxPayloadLen)][2B length parity][payload parity (maxPayloadLen bytes)]`,
+//! enabling exact length recovery for variable-length packet groups (including 0-byte packets).
+@file:NoGC
+
+/// Fixed FEC wire header size in bytes.
+pub const FEC_HEADER_LEN: I64 = 8
+
+/// Length prefix carried inside parity packets to restore exact variable packet lengths.
+pub const FEC_PARITY_LEN_PREFIX: I64 = 2
+
+/// Magic byte identifying single-parity XOR FEC packets.
+pub const FEC_MAGIC_XOR: U8 = 0xE5u8
+
+/// Magic byte identifying multi-parity Reed-Solomon FEC packets.
+pub const FEC_MAGIC_RS: U8 = 0xE6u8
+
+/// Maximum payload bytes per FEC packet (fits standard IPv4 UDP datagram limit).
+pub const FEC_MAX_PAYLOAD: I64 = 65507
+
+/// Parsed 8-byte FEC packet header.
+pub struct FecHeader {
+	pub magic: U8
+	pub groupId: U16
+	pub index: U8
+	pub totalData: U8
+	pub totalParity: U8
+	pub origLen: U16
+}
+
+/// Encodes an 8-byte FEC header in big-endian byte order into `dst[0..8]`.
+pub fun EncodeFecHeader(hdr: FecHeader, dst: Slice[U8]) -> Unit ! ErasureError {
+	if dst.Len() < FEC_HEADER_LEN {
+		return .Err(NewError(.BufferTooSmall, "erasure: FEC header destination buffer < 8 bytes"))
+	}
+	if hdr.magic != FEC_MAGIC_XOR && hdr.magic != FEC_MAGIC_RS {
+		return .Err(NewError(.InvalidPacket, "erasure: invalid FEC header magic"))
+	}
+	let k = hdr.totalData as I64
+	let m = hdr.totalParity as I64
+	try ValidateShardConfig(k, m)
+	if hdr.index as I64 >= k + m {
+		return .Err(NewError(.InvalidPacket, "erasure: FEC packet index out of range"))
+	}
+	if hdr.origLen as I64 > FEC_MAX_PAYLOAD {
+		return .Err(NewError(.PacketTooLarge, "erasure: FEC payload exceeds maximum allowed size"))
+	}
+	dst[0] = hdr.magic
+	dst[1] = ((hdr.groupId >> 8u16) & 0xFFu16) as U8
+	dst[2] = (hdr.groupId & 0xFFu16) as U8
+	dst[3] = hdr.index
+	dst[4] = hdr.totalData
+	dst[5] = hdr.totalParity
+	dst[6] = ((hdr.origLen >> 8u16) & 0xFFu16) as U8
+	dst[7] = (hdr.origLen & 0xFFu16) as U8
+	.Ok(.())
+}
+
+/// Decodes and strictly validates an 8-byte FEC header from `src[0..8]`.
+pub fun DecodeFecHeader(src: Slice[U8]) -> FecHeader ! ErasureError {
+	if src.Len() < FEC_HEADER_LEN {
+		return .Err(NewError(.InvalidPacket, "erasure: truncated FEC header"))
+	}
+	let magic = src[0]
+	if magic != FEC_MAGIC_XOR && magic != FEC_MAGIC_RS {
+		return .Err(NewError(.InvalidPacket, "erasure: invalid FEC header magic"))
+	}
+	let groupId = ((src[1] as U16) << 8u16) | (src[2] as U16)
+	let index = src[3]
+	let totalData = src[4]
+	let totalParity = src[5]
+	let origLen = ((src[6] as U16) << 8u16) | (src[7] as U16)
+
+	let k = totalData as I64
+	let m = totalParity as I64
+	try ValidateShardConfig(k, m)
+	if magic == FEC_MAGIC_XOR && m != 1 {
+		return .Err(NewError(.InvalidPacket, "erasure: XOR FEC packet must have totalParity == 1"))
+	}
+	if index as I64 >= k + m {
+		return .Err(NewError(.InvalidPacket, "erasure: FEC packet index out of range"))
+	}
+	if origLen as I64 > FEC_MAX_PAYLOAD {
+		return .Err(NewError(.PacketTooLarge, "erasure: FEC payload exceeds maximum allowed size"))
+	}
+	.Ok(FecHeader{
+		magic: magic
+		groupId: groupId
+		index: index
+		totalData: totalData
+		totalParity: totalParity
+		origLen: origLen
+	})
+}
+
+/// Validates input packet group dimensions and returns the maximum payload length.
+pub fun ValidatePacketGroup(packets: Slice[Slice[U8]], parityCount: I64) -> I64 ! ErasureError {
+	let k = packets.Len()
+	try ValidateShardConfig(k, parityCount)
+	var maxLen: I64 = 0
+	var i: I64 = 0
+	for i < k {
+		let plen = packets[i].Len()
+		if plen > FEC_MAX_PAYLOAD {
+			return .Err(NewError(.PacketTooLarge, "erasure: FEC input packet exceeds maximum allowed size"))
+		}
+		if plen > maxLen {
+			maxLen = plen
+		}
+		i += 1
+	}
+	.Ok(maxLen)
+}
+
+/// Zero-allocation single-parity XOR encoder writing the 2-byte length parity and
+/// payload parity into `parityOut[0 .. FEC_HEADER_LEN + 2 + maxLen]`.
+pub fun XorFecEncodeParityInto(groupId: U16, packets: Slice[Slice[U8]], parityOut: Slice[U8]) -> I64 ! ErasureError {
+	let maxLen = try ValidatePacketGroup(packets, 1)
+	let needed = FEC_HEADER_LEN + FEC_PARITY_LEN_PREFIX + maxLen
+	if parityOut.Len() < needed {
+		return .Err(NewError(.BufferTooSmall, "erasure: XOR parity output buffer too small"))
+	}
+	let k = packets.Len()
+	let hdr = FecHeader{
+		magic: FEC_MAGIC_XOR
+		groupId: groupId
+		index: k as U8
+		totalData: k as U8
+		totalParity: 1u8
+		origLen: maxLen as U16
+	}
+	try EncodeFecHeader(hdr, parityOut)
+
+	var z = FEC_HEADER_LEN
+	for z < needed {
+		parityOut[z] = 0u8
+		z += 1
+	}
+
+	let dstPayload = parityOut[FEC_HEADER_LEN + FEC_PARITY_LEN_PREFIX..needed]
+	var i: I64 = 0
+	for i < k {
+		let p = packets[i]
+		let plen = p.Len()
+		parityOut[FEC_HEADER_LEN] = parityOut[FEC_HEADER_LEN] ^ (((plen >> 8) & 0xFF) as U8)
+		parityOut[FEC_HEADER_LEN + 1] = parityOut[FEC_HEADER_LEN + 1] ^ ((plen & 0xFF) as U8)
+		if plen > 0 {
+			XorSlice(dstPayload[0..plen], p)
+		}
+		i += 1
+	}
+	.Ok(needed)
+}

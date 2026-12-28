@@ -1,0 +1,94 @@
+//! Structured error types for `erasure`.
+@file:NoGC
+
+/// Categorized error kinds for GF(2^8) Reed-Solomon and packet FEC operations.
+pub enum ErasureErrorKind {
+	InvalidShardConfig
+	ShardCountMismatch
+	ShardSizeMismatch
+	BufferTooSmall
+	NotEnoughShards
+	SingularMatrix
+	InvalidPacket
+	GroupMismatch
+	PacketTooLarge
+	DuplicateIndex
+}
+
+def ErasureErrorKind: Eq, ToString {
+	pub fun Eq(self, other: ErasureErrorKind) -> Bool {
+		match self {
+			.InvalidShardConfig => match other {
+				.InvalidShardConfig => true
+				_ => false
+			}
+			.ShardCountMismatch => match other {
+				.ShardCountMismatch => true
+				_ => false
+			}
+			.ShardSizeMismatch => match other {
+				.ShardSizeMismatch => true
+				_ => false
+			}
+			.BufferTooSmall => match other {
+				.BufferTooSmall => true
+				_ => false
+			}
+			.NotEnoughShards => match other {
+				.NotEnoughShards => true
+				_ => false
+			}
+			.SingularMatrix => match other {
+				.SingularMatrix => true
+				_ => false
+			}
+			.InvalidPacket => match other {
+				.InvalidPacket => true
+				_ => false
+			}
+			.GroupMismatch => match other {
+				.GroupMismatch => true
+				_ => false
+			}
+			.PacketTooLarge => match other {
+				.PacketTooLarge => true
+				_ => false
+			}
+			.DuplicateIndex => match other {
+				.DuplicateIndex => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidShardConfig => "invalid_shard_config"
+			.ShardCountMismatch => "shard_count_mismatch"
+			.ShardSizeMismatch => "shard_size_mismatch"
+			.BufferTooSmall => "buffer_too_small"
+			.NotEnoughShards => "not_enough_shards"
+			.SingularMatrix => "singular_matrix"
+			.InvalidPacket => "invalid_packet"
+			.GroupMismatch => "group_mismatch"
+			.PacketTooLarge => "packet_too_large"
+			.DuplicateIndex => "duplicate_index"
+		}
+	}
+}
+
+/// Structured error returned by `erasure` operations.
+pub struct ErasureError {
+	pub kind: ErasureErrorKind
+	pub message: String
+}
+
+def ErasureError: ToString {
+	pub fun ToString(self) -> String {
+		self.message
+	}
+}
+
+pub fun NewError(kind: ErasureErrorKind, message: String) -> ErasureError {
+	ErasureError{ kind: kind; message: message }
+}
