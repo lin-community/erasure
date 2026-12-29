@@ -215,14 +215,14 @@ pub fun MulAddSlice(dst: Slice[U8], src: Slice[U8], coeff: U8) {
 						for n - i >= 32 {
 							let x0 = simd.U8x16.Load(sp + i)
 							let lo0 = x0 & mask0F
-							let hi0 = mem.BitCast[simd.U8x16, simd.I32x4](simd.I32x4.Load((sp + i) as *I32).ShrU(4i32)) & mask0F
+							let hi0 = mem.BitCast[simd.U8x16, simd.I32x4](mem.BitCast[simd.I32x4, simd.U8x16](x0).ShrU(4i32)) & mask0F
 							let p0 = loTbl.Shuffle(lo0) ^ hiTbl.Shuffle(hi0)
 							let d0 = simd.U8x16.Load(dp + i)
 							(d0 ^ p0).Store(dp + i)
 
 							let x1 = simd.U8x16.Load(sp + i + 16)
 							let lo1 = x1 & mask0F
-							let hi1 = mem.BitCast[simd.U8x16, simd.I32x4](simd.I32x4.Load((sp + i + 16) as *I32).ShrU(4i32)) & mask0F
+							let hi1 = mem.BitCast[simd.U8x16, simd.I32x4](mem.BitCast[simd.I32x4, simd.U8x16](x1).ShrU(4i32)) & mask0F
 							let p1 = loTbl.Shuffle(lo1) ^ hiTbl.Shuffle(hi1)
 							let d1 = simd.U8x16.Load(dp + i + 16)
 							(d1 ^ p1).Store(dp + i + 16)
@@ -232,7 +232,7 @@ pub fun MulAddSlice(dst: Slice[U8], src: Slice[U8], coeff: U8) {
 						for n - i >= 16 {
 							let x = simd.U8x16.Load(sp + i)
 							let lo = x & mask0F
-							let hi = mem.BitCast[simd.U8x16, simd.I32x4](simd.I32x4.Load((sp + i) as *I32).ShrU(4i32)) & mask0F
+							let hi = mem.BitCast[simd.U8x16, simd.I32x4](mem.BitCast[simd.I32x4, simd.U8x16](x).ShrU(4i32)) & mask0F
 							let p = loTbl.Shuffle(lo) ^ hiTbl.Shuffle(hi)
 							let d = simd.U8x16.Load(dp + i)
 							(d ^ p).Store(dp + i)
@@ -326,12 +326,12 @@ pub fun MulSlice(dst: Slice[U8], src: Slice[U8], coeff: U8) {
 						for n - i >= 32 {
 							let x0 = simd.U8x16.Load(sp + i)
 							let lo0 = x0 & mask0F
-							let hi0 = mem.BitCast[simd.U8x16, simd.I32x4](simd.I32x4.Load((sp + i) as *I32).ShrU(4i32)) & mask0F
+							let hi0 = mem.BitCast[simd.U8x16, simd.I32x4](mem.BitCast[simd.I32x4, simd.U8x16](x0).ShrU(4i32)) & mask0F
 							(loTbl.Shuffle(lo0) ^ hiTbl.Shuffle(hi0)).Store(dp + i)
 
 							let x1 = simd.U8x16.Load(sp + i + 16)
 							let lo1 = x1 & mask0F
-							let hi1 = mem.BitCast[simd.U8x16, simd.I32x4](simd.I32x4.Load((sp + i + 16) as *I32).ShrU(4i32)) & mask0F
+							let hi1 = mem.BitCast[simd.U8x16, simd.I32x4](mem.BitCast[simd.I32x4, simd.U8x16](x1).ShrU(4i32)) & mask0F
 							(loTbl.Shuffle(lo1) ^ hiTbl.Shuffle(hi1)).Store(dp + i + 16)
 							i += 32
 						}
@@ -339,7 +339,7 @@ pub fun MulSlice(dst: Slice[U8], src: Slice[U8], coeff: U8) {
 						for n - i >= 16 {
 							let x = simd.U8x16.Load(sp + i)
 							let lo = x & mask0F
-							let hi = mem.BitCast[simd.U8x16, simd.I32x4](simd.I32x4.Load((sp + i) as *I32).ShrU(4i32)) & mask0F
+							let hi = mem.BitCast[simd.U8x16, simd.I32x4](mem.BitCast[simd.I32x4, simd.U8x16](x).ShrU(4i32)) & mask0F
 							(loTbl.Shuffle(lo) ^ hiTbl.Shuffle(hi)).Store(dp + i)
 							i += 16
 						}
