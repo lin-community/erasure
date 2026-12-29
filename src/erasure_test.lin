@@ -1027,3 +1027,217 @@ fun TestRsConcurrentEncoderRaceSafe(t: ^testing.Test) {
 		w += 1
 	}
 }
+
+fun ScalarEncodeRef(enc: RsEncoder, shards: List[List[U8]], shardLen: I64) -> List[List[U8]] {
+	let k = enc.DataShards()
+	let m = enc.ParityShards()
+	let out = List[List[U8]].WithCapacity(m)
+	var p: I64 = 0
+	for p < m {
+		let par = MakeZeroBuf(shardLen)
+		var i: I64 = 0
+		for i < shardLen {
+			var acc: U8 = 0u8
+			var d: I64 = 0
+			for d < k {
+				let c = enc.ParityCoeff(p, d)
+				acc = acc ^ GfMulRef(c, shards[d][i])
+				d += 1
+			}
+			par[i] = acc
+			i += 1
+		}
+		out.Push(par)
+		p += 1
+	}
+	out
+}
+
+@Test
+fun TestSimdFusedKernelsExactAgainstScalarRef(t: ^testing.Test) {
+	let lens: List[I64] = [0, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 129, 4096]
+	let coeffPairs: List[struct(U8, U8)] = [
+		.(0u8, 0u8), .(0u8, 1u8), .(1u8, 0u8), .(1u8, 1u8), .(1u8, 0x5Au8), .(0xA3u8, 1u8),
+		.(0x02u8, 0x03u8), .(0x53u8, 0xCAu8), .(0xFEu8, 0xFFu8),
+	]
+	var li: I64 = 0
+	for li < lens.Len() {
+		let n = lens[li]
+		let src0 = MakeZeroBuf(n + 5)
+		let src1 = MakeZeroBuf(n + 5)
+		FillPattern(src0.AsSlice(), (li * 13 + 3) as U8)
+		FillPattern(src1.AsSlice(), (li * 17 + 9) as U8)
+		// Test unaligned subslice starting at offset 1 (and 3 for src1).
+		let s0 = src0.AsSlice()[1..1 + n]
+		let s1 = src1.AsSlice()[3..3 + n]
+
+		// XorSlice exact check.
+		let xGot = MakeZeroBuf(n + 3)
+		FillPattern(xGot.AsSlice(), (li + 41) as U8)
+		let xRef = CloneBuf(xGot.AsSlice()[1..1 + n])
+		var i: I64 = 0
+		for i < n {
+			xRef[i] = xRef[i] ^ s0[i]
+			i += 1
+		}
+		XorSlice(xGot.AsSlice()[1..1 + n], s0)
+		t.Assert(SlicesEq(xGot.AsSlice()[1..1 + n], xRef.AsSlice()), "XorSlice mismatch at len=" + n.ToString())
+
+		var pi: I64 = 0
+		for pi < coeffPairs.Len() {
+			let c0 = coeffPairs[pi].0
+			let c1 = coeffPairs[pi].1
+
+			// Mul2Slice check.
+			let d0 = MakeZeroBuf(n + 2)
+			let d1 = MakeZeroBuf(n + 4)
+			FillPattern(d0.AsSlice(), 0xAAu8)
+			FillPattern(d1.AsSlice(), 0x55u8)
+			Mul2Slice(d0.AsSlice()[1..1 + n], d1.AsSlice()[2..2 + n], s0, c0, c1)
+			i = 0
+			for i < n {
+				t.Equal(d0[1 + i], GfMulRef(c0, s0[i]))
+				t.Equal(d1[2 + i], GfMulRef(c1, s0[i]))
+				i += 1
+			}
+
+			// MulAdd2Slice check.
+			let a0 = MakeZeroBuf(n + 2)
+			let a1 = MakeZeroBuf(n + 4)
+			FillPattern(a0.AsSlice(), (pi + 11) as U8)
+			FillPattern(a1.AsSlice(), (pi + 23) as U8)
+			let ref0 = CloneBuf(a0.AsSlice()[1..1 + n])
+			let ref1 = CloneBuf(a1.AsSlice()[2..2 + n])
+			i = 0
+			for i < n {
+				ref0[i] = ref0[i] ^ GfMulRef(c0, s0[i])
+				ref1[i] = ref1[i] ^ GfMulRef(c1, s0[i])
+				i += 1
+			}
+			MulAdd2Slice(a0.AsSlice()[1..1 + n], a1.AsSlice()[2..2 + n], s0, c0, c1)
+			t.Assert(SlicesEq(a0.AsSlice()[1..1 + n], ref0.AsSlice()))
+			t.Assert(SlicesEq(a1.AsSlice()[2..2 + n], ref1.AsSlice()))
+
+			// MulAdd2SrcSlice check.
+			let mDst = MakeZeroBuf(n + 2)
+			FillPattern(mDst.AsSlice(), (pi + 71) as U8)
+			let mRef = CloneBuf(mDst.AsSlice()[1..1 + n])
+			i = 0
+			for i < n {
+				mRef[i] = mRef[i] ^ GfMulRef(c0, s0[i]) ^ GfMulRef(c1, s1[i])
+				i += 1
+			}
+			MulAdd2SrcSlice(mDst.AsSlice()[1..1 + n], s0, s1, c0, c1)
+			t.Assert(SlicesEq(mDst.AsSlice()[1..1 + n], mRef.AsSlice()))
+			pi += 1
+		}
+		li += 1
+	}
+}
+
+@Test
+fun TestRsExactByteParityAndReconstructAcrossConfigsAndLengths(t: ^testing.Test) {
+	let configs: List[struct(I64, I64)] = [
+		.(1, 1), .(2, 1), .(2, 2), .(3, 2), .(4, 2), .(4, 3), .(5, 3), .(6, 3), .(10, 4),
+	]
+	let lens: List[I64] = [0, 1, 15, 16, 17, 63, 64, 4096, 65536]
+
+	var ci: I64 = 0
+	for ci < configs.Len() {
+		let k = configs[ci].0
+		let m = configs[ci].1
+		let total = k + m
+		let enc = match RsEncoder.New(k, m) {
+			.Ok(e) => e
+			.Err(_) => {
+				t.Fail("RsEncoder.New failed")
+				return
+			}
+		}
+
+		var li: I64 = 0
+		for li < lens.Len() {
+			let slen = lens[li]
+			// Run 65536 on key representative configs to keep test runtime crisp (< 2s).
+			if slen == 65536 && !(k == 4 && m == 2) && !(k == 10 && m == 4) && !(k == 5 && m == 3) {
+				li += 1
+				continue
+			}
+			let shards = MakeShardSet(total, slen, (ci * 19 + li * 7 + 5) as U8)
+			match enc.Encode(ShardViews(shards).AsSlice()) {
+				.Ok(_) => {}
+				.Err(_) => {
+					t.Fail("Encode failed")
+					return
+				}
+			}
+			match enc.Verify(ShardViews(shards).AsSlice()) {
+				.Ok(ok) => t.Assert(ok, "Verify failed")
+				.Err(_) => t.Fail("Verify errored")
+			}
+
+			// Byte-for-byte parity equivalence vs pure scalar GF(2^8) reference.
+			if slen <= 4096 {
+				let refParity = ScalarEncodeRef(enc, shards, slen)
+				var p: I64 = 0
+				for p < m {
+					t.Assert(
+						SlicesEq(shards[k + p].AsSlice(), refParity[p].AsSlice()),
+						"parity mismatch vs scalar ref for k=" + k.ToString() + " m=" +
+							m.ToString() + " len=" + slen.ToString(),
+					)
+					p += 1
+				}
+			}
+
+			// Reconstruct worst-case m lost shards (mix of data + parity where m >= 2).
+			let orig = List[List[U8]].WithCapacity(total)
+			let present = List[Bool].WithCapacity(total)
+			var i: I64 = 0
+			for i < total {
+				orig.Push(CloneBuf(shards[i].AsSlice()))
+				present.Push(true)
+				i += 1
+			}
+			let loseData = if m <= k { m } else { k }
+			var ld: I64 = 0
+			for ld < loseData {
+				present[ld] = false
+				var b: I64 = 0
+				for b < slen {
+					shards[ld][b] = 0xCCu8
+					b += 1
+				}
+				ld += 1
+			}
+			let loseParity = m - loseData
+			var lp: I64 = 0
+			for lp < loseParity {
+				present[k + lp] = false
+				var b: I64 = 0
+				for b < slen {
+					shards[k + lp][b] = 0xDDu8
+					b += 1
+				}
+				lp += 1
+			}
+			match enc.Reconstruct(ShardViews(shards).AsSlice(), present.AsSlice()) {
+				.Ok(_) => {}
+				.Err(_) => {
+					t.Fail("Reconstruct failed")
+					return
+				}
+			}
+			i = 0
+			for i < total {
+				t.Assert(
+					SlicesEq(shards[i].AsSlice(), orig[i].AsSlice()),
+					"reconstruct mismatch for k=" + k.ToString() + " m=" + m.ToString() + " len=" + slen.ToString(),
+				)
+				i += 1
+			}
+			li += 1
+		}
+		ci += 1
+	}
+}

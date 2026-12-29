@@ -11,7 +11,7 @@
 import core.mem
 
 /// L1-cache-friendly chunk size (bytes) for blocked encoding and reconstruction.
-const RS_CHUNK_SIZE: I64 = 4096
+const RS_CHUNK_SIZE: I64 = 16384
 
 /// Maximum `dataShards` supported by the zero-allocation stack-matrix fast path.
 const RS_STACK_MAX_K: I64 = 32
@@ -162,20 +162,39 @@ pub fun EncodeParityRows(parityRows: Slice[U8], k: I64, m: I64, shards: Slice[Sl
 		}
 		let end = off + chunk
 		var p: I64 = 0
-		for p < m {
-			let pOff = p * k
-			let dst = shards[k + p][off..end]
-			let c0 = parityRows[pOff]
+		for p + 1 < m {
+			let pOff0 = p * k
+			let pOff1 = (p + 1) * k
+			let dst0 = shards[k + p][off..end]
+			let dst1 = shards[k + p + 1][off..end]
 			let src0 = shards[0][off..end]
-			MulSlice(dst, src0, c0)
+			Mul2Slice(dst0, dst1, src0, parityRows[pOff0], parityRows[pOff1])
 			var d: I64 = 1
 			for d < k {
-				let c = parityRows[pOff + d]
 				let src = shards[d][off..end]
-				MulAddSlice(dst, src, c)
+				MulAdd2Slice(dst0, dst1, src, parityRows[pOff0 + d], parityRows[pOff1 + d])
 				d += 1
 			}
-			p += 1
+			p += 2
+		}
+		if p < m {
+			let pOff = p * k
+			let dst = shards[k + p][off..end]
+			MulSlice(dst, shards[0][off..end], parityRows[pOff])
+			var d: I64 = 1
+			for d + 1 < k {
+				MulAdd2SrcSlice(
+					dst,
+					shards[d][off..end],
+					shards[d + 1][off..end],
+					parityRows[pOff + d],
+					parityRows[pOff + d + 1],
+				)
+				d += 2
+			}
+			if d < k {
+				MulAddSlice(dst, shards[d][off..end], parityRows[pOff + d])
+			}
 		}
 		off = end
 	}
@@ -205,22 +224,52 @@ pub fun ReconstructMissingData(
 		}
 		let end = off + chunk
 		var mi: I64 = 0
-		for mi < missingCount {
+		for mi + 1 < missingCount {
+			let d0 = missingData[mi]
+			let d1 = missingData[mi + 1]
+			let rowOff0 = d0 * k
+			let rowOff1 = d1 * k
+			let dst0 = shards[d0][off..end]
+			let dst1 = shards[d1][off..end]
+			let src0 = shards[sel[0]][off..end]
+			Mul2Slice(dst0, dst1, src0, invSub[rowOff0], invSub[rowOff1])
+			var j: I64 = 1
+			for j < k {
+				let c0 = invSub[rowOff0 + j]
+				let c1 = invSub[rowOff1 + j]
+				if c0 != 0u8 || c1 != 0u8 {
+					let src = shards[sel[j]][off..end]
+					MulAdd2Slice(dst0, dst1, src, c0, c1)
+				}
+				j += 1
+			}
+			mi += 2
+		}
+		if mi < missingCount {
 			let d = missingData[mi]
 			let rowOff = d * k
 			let dst = shards[d][off..end]
 			let src0 = shards[sel[0]][off..end]
 			MulSlice(dst, src0, invSub[rowOff])
 			var j: I64 = 1
-			for j < k {
+			for j + 1 < k {
+				let c0 = invSub[rowOff + j]
+				let c1 = invSub[rowOff + j + 1]
+				if c0 != 0u8 && c1 != 0u8 {
+					MulAdd2SrcSlice(dst, shards[sel[j]][off..end], shards[sel[j + 1]][off..end], c0, c1)
+				} else if c0 != 0u8 {
+					MulAddSlice(dst, shards[sel[j]][off..end], c0)
+				} else if c1 != 0u8 {
+					MulAddSlice(dst, shards[sel[j + 1]][off..end], c1)
+				}
+				j += 2
+			}
+			if j < k {
 				let c = invSub[rowOff + j]
 				if c != 0u8 {
-					let src = shards[sel[j]][off..end]
-					MulAddSlice(dst, src, c)
+					MulAddSlice(dst, shards[sel[j]][off..end], c)
 				}
-				j += 1
 			}
-			mi += 1
 		}
 		off = end
 	}
@@ -248,19 +297,42 @@ pub fun ReconstructMissingParity(
 		}
 		let end = off + chunk
 		var mi: I64 = 0
-		for mi < missingCount {
-			let p = missingParity[mi]
-			let pOff = p * k
-			let dst = shards[k + p][off..end]
+		for mi + 1 < missingCount {
+			let p0 = missingParity[mi]
+			let p1 = missingParity[mi + 1]
+			let pOff0 = p0 * k
+			let pOff1 = p1 * k
+			let dst0 = shards[k + p0][off..end]
+			let dst1 = shards[k + p1][off..end]
 			let src0 = shards[0][off..end]
-			MulSlice(dst, src0, parityRows[pOff])
+			Mul2Slice(dst0, dst1, src0, parityRows[pOff0], parityRows[pOff1])
 			var d: I64 = 1
 			for d < k {
 				let src = shards[d][off..end]
-				MulAddSlice(dst, src, parityRows[pOff + d])
+				MulAdd2Slice(dst0, dst1, src, parityRows[pOff0 + d], parityRows[pOff1 + d])
 				d += 1
 			}
-			mi += 1
+			mi += 2
+		}
+		if mi < missingCount {
+			let p = missingParity[mi]
+			let pOff = p * k
+			let dst = shards[k + p][off..end]
+			MulSlice(dst, shards[0][off..end], parityRows[pOff])
+			var d: I64 = 1
+			for d + 1 < k {
+				MulAdd2SrcSlice(
+					dst,
+					shards[d][off..end],
+					shards[d + 1][off..end],
+					parityRows[pOff + d],
+					parityRows[pOff + d + 1],
+				)
+				d += 2
+			}
+			if d < k {
+				MulAddSlice(dst, shards[d][off..end], parityRows[pOff + d])
+			}
 		}
 		off = end
 	}
@@ -358,38 +430,60 @@ pub fun ReconstructStack(
 	true
 }
 
-/// Zero-GC verification of parity shards against data shards using a stack chunk buffer.
+/// Zero-GC verification of parity shards against data shards using stack chunk buffers.
 pub fun VerifyParityRows(parityRows: Slice[U8], k: I64, m: I64, shards: Slice[Slice[U8]], shardLen: I64) -> Bool {
 	if shardLen == 0 {
 		return true
 	}
-	let scratch: Array[U8, 4096] = Array.Zero()
+	const VERIFY_CHUNK: I64 = 4096
+	let scratch0: Array[U8, 4096] = Array.Zero()
+	let scratch1: Array[U8, 4096] = Array.Zero()
 	var off: I64 = 0
 	for off < shardLen {
 		let rem = shardLen - off
-		let chunk = if rem < RS_CHUNK_SIZE {
+		let chunk = if rem < VERIFY_CHUNK {
 			rem
 		} else {
-			RS_CHUNK_SIZE
+			VERIFY_CHUNK
 		}
 		let end = off + chunk
-		let tmp = scratch.AsSlice()[0..chunk]
+		let tmp0 = scratch0.AsSlice()[0..chunk]
+		let tmp1 = scratch1.AsSlice()[0..chunk]
 		var p: I64 = 0
-		for p < m {
-			let pOff = p * k
-			let src0 = shards[0][off..end]
-			MulSlice(tmp, src0, parityRows[pOff])
+		for p + 1 < m {
+			let pOff0 = p * k
+			let pOff1 = (p + 1) * k
+			Mul2Slice(tmp0, tmp1, shards[0][off..end], parityRows[pOff0], parityRows[pOff1])
 			var d: I64 = 1
 			for d < k {
-				let src = shards[d][off..end]
-				MulAddSlice(tmp, src, parityRows[pOff + d])
+				MulAdd2Slice(tmp0, tmp1, shards[d][off..end], parityRows[pOff0 + d], parityRows[pOff1 + d])
 				d += 1
 			}
-			let actual = shards[k + p][off..end]
-			if !BytesEqual(tmp, actual) {
+			if !BytesEqual(tmp0, shards[k + p][off..end]) || !BytesEqual(tmp1, shards[k + p + 1][off..end]) {
 				return false
 			}
-			p += 1
+			p += 2
+		}
+		if p < m {
+			let pOff = p * k
+			MulSlice(tmp0, shards[0][off..end], parityRows[pOff])
+			var d: I64 = 1
+			for d + 1 < k {
+				MulAdd2SrcSlice(
+					tmp0,
+					shards[d][off..end],
+					shards[d + 1][off..end],
+					parityRows[pOff + d],
+					parityRows[pOff + d + 1],
+				)
+				d += 2
+			}
+			if d < k {
+				MulAddSlice(tmp0, shards[d][off..end], parityRows[pOff + d])
+			}
+			if !BytesEqual(tmp0, shards[k + p][off..end]) {
+				return false
+			}
 		}
 		off = end
 	}

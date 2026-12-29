@@ -122,6 +122,7 @@ pub fun GfMulHiTable(coeff: U8) -> simd.U8x16 {
 }
 
 /// Computes `dst[i] ^= src[i]` for `0 <= i < min(dst.Len(), src.Len())`.
+/// Uses 64-byte unrolled 128-bit SIMD (`U8x16` XOR) on ARM64 and x86_64 with exact scalar tail.
 @When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64)
 pub fun XorSlice(dst: Slice[U8], src: Slice[U8]) {
 	let n = if dst.Len() < src.Len() {
@@ -138,14 +139,17 @@ pub fun XorSlice(dst: Slice[U8], src: Slice[U8]) {
 				let dp = dst.AsPtr()
 				let sp = src.AsPtr()
 				var i: I64 = 0
-				// SAFETY: Subtraction guard `n - i >= 16` guarantees both reads and write stay in [0, n).
+				// SAFETY: Subtraction guard `n - i >= 64` guarantees all 4x16B loads/stores stay in [0, n).
+				for n - i >= 64 {
+					(simd.U8x16.Load(dp + i) ^ simd.U8x16.Load(sp + i)).Store(dp + i)
+					(simd.U8x16.Load(dp + i + 16) ^ simd.U8x16.Load(sp + i + 16)).Store(dp + i + 16)
+					(simd.U8x16.Load(dp + i + 32) ^ simd.U8x16.Load(sp + i + 32)).Store(dp + i + 32)
+					(simd.U8x16.Load(dp + i + 48) ^ simd.U8x16.Load(sp + i + 48)).Store(dp + i + 48)
+					i += 64
+				}
+				// SAFETY: Subtraction guard `n - i >= 16` guarantees 16B load/store stays in [0, n).
 				for n - i >= 16 {
-					let d0 = mem.ReadUnaligned[U64]((dp + i) as *U64)
-					let s0 = mem.ReadUnaligned[U64]((sp + i) as *U64)
-					mem.WriteUnaligned[U64]((dp + i) as *U64, d0 ^ s0)
-					let d1 = mem.ReadUnaligned[U64]((dp + i + 8) as *U64)
-					let s1 = mem.ReadUnaligned[U64]((sp + i + 8) as *U64)
-					mem.WriteUnaligned[U64]((dp + i + 8) as *U64, d1 ^ s1)
+					(simd.U8x16.Load(dp + i) ^ simd.U8x16.Load(sp + i)).Store(dp + i)
 					i += 16
 				}
 				// SAFETY: Subtraction guard `n - i >= 8` guarantees both reads and write stay in [0, n).
@@ -389,4 +393,294 @@ pub fun MulSlice(dst: Slice[U8], src: Slice[U8], coeff: U8) {
 		dst[i] = GF_MUL_LO_TABLES[cOff + (b & 0x0F)] ^ GF_MUL_HI_TABLES[cOff + (b >> 4)]
 		i += 1
 	}
+}
+
+/// Fused 2-output GF(2^8) multiply: simultaneously computes `dst0[i] = coeff0 * src[i]` and
+/// `dst1[i] = coeff1 * src[i]` in a single pass over `src`, amortizing source loads and
+/// nibble extraction across two parity/recovery targets.
+/// PUBLIC DATA ONLY — never pass cryptographic secrets.
+@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64)
+pub fun Mul2Slice(dst0: Slice[U8], dst1: Slice[U8], src: Slice[U8], coeff0: U8, coeff1: U8) {
+	let n0 = if dst0.Len() < dst1.Len() {
+		dst0.Len()
+	} else {
+		dst1.Len()
+	}
+	let n = if n0 < src.Len() { n0 } else { src.Len() }
+	if n == 0 {
+		return
+	}
+	if coeff0 <= 1u8 || coeff1 <= 1u8 {
+		MulSlice(dst0[0..n], src[0..n], coeff0)
+		MulSlice(dst1[0..n], src[0..n], coeff1)
+		return
+	}
+	let cOff0 = coeff0 as I64 * 16
+	let cOff1 = coeff1 as I64 * 16
+	fixed (dst0) {
+		fixed (dst1) {
+			fixed (src) {
+				fixed (GF_MUL_LO_TABLES) {
+					fixed (GF_MUL_HI_TABLES) {
+						unsafe {
+							let d0p = dst0.AsPtr()
+							let d1p = dst1.AsPtr()
+							let sp = src.AsPtr()
+							let lo0Ptr = GF_MUL_LO_TABLES.AsPtr() + cOff0
+							let hi0Ptr = GF_MUL_HI_TABLES.AsPtr() + cOff0
+							let lo1Ptr = GF_MUL_LO_TABLES.AsPtr() + cOff1
+							let hi1Ptr = GF_MUL_HI_TABLES.AsPtr() + cOff1
+							// SAFETY: `cOff* <= 255 * 16 = 4080`, tables have 4096 bytes.
+							let loTbl0 = simd.U8x16.Load(lo0Ptr)
+							let hiTbl0 = simd.U8x16.Load(hi0Ptr)
+							let loTbl1 = simd.U8x16.Load(lo1Ptr)
+							let hiTbl1 = simd.U8x16.Load(hi1Ptr)
+							let mask0F = simd.U8x16.Splat(0x0Fu8)
+							var i: I64 = 0
+							// SAFETY: Subtraction guard `n - i >= 32` guarantees all loads/stores stay in [0, n).
+							for n - i >= 32 {
+								let x0 = simd.U8x16.Load(sp + i)
+								let lo0 = x0 & mask0F
+								let hi0 = mem.BitCast[simd.U8x16, simd.I32x4](mem.BitCast[simd.I32x4, simd.U8x16](x0).ShrU(4i32)) & mask0F
+								(loTbl0.Shuffle(lo0) ^ hiTbl0.Shuffle(hi0)).Store(d0p + i)
+								(loTbl1.Shuffle(lo0) ^ hiTbl1.Shuffle(hi0)).Store(d1p + i)
+
+								let x1 = simd.U8x16.Load(sp + i + 16)
+								let lo1 = x1 & mask0F
+								let hi1 = mem.BitCast[simd.U8x16, simd.I32x4](mem.BitCast[simd.I32x4, simd.U8x16](x1).ShrU(4i32)) & mask0F
+								(loTbl0.Shuffle(lo1) ^ hiTbl0.Shuffle(hi1)).Store(d0p + i + 16)
+								(loTbl1.Shuffle(lo1) ^ hiTbl1.Shuffle(hi1)).Store(d1p + i + 16)
+								i += 32
+							}
+							// SAFETY: Subtraction guard `n - i >= 16` guarantees all loads/stores stay in [0, n).
+							for n - i >= 16 {
+								let x = simd.U8x16.Load(sp + i)
+								let lo = x & mask0F
+								let hi = mem.BitCast[simd.U8x16, simd.I32x4](mem.BitCast[simd.I32x4, simd.U8x16](x).ShrU(4i32)) & mask0F
+								(loTbl0.Shuffle(lo) ^ hiTbl0.Shuffle(hi)).Store(d0p + i)
+								(loTbl1.Shuffle(lo) ^ hiTbl1.Shuffle(hi)).Store(d1p + i)
+								i += 16
+							}
+							// SAFETY: Loop guard `i < n` and nibble masks guarantee all accesses stay in-bounds.
+							for i < n {
+								let b = *(sp + i) as I64
+								let loIdx = b & 0x0F
+								let hiIdx = b >> 4
+								*(d0p + i) = *(lo0Ptr + loIdx) ^ *(hi0Ptr + hiIdx)
+								*(d1p + i) = *(lo1Ptr + loIdx) ^ *(hi1Ptr + hiIdx)
+								i += 1
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64)
+pub fun Mul2Slice(dst0: Slice[U8], dst1: Slice[U8], src: Slice[U8], coeff0: U8, coeff1: U8) {
+	let n0 = if dst0.Len() < dst1.Len() {
+		dst0.Len()
+	} else {
+		dst1.Len()
+	}
+	let n = if n0 < src.Len() { n0 } else { src.Len() }
+	if n == 0 {
+		return
+	}
+	MulSlice(dst0[0..n], src[0..n], coeff0)
+	MulSlice(dst1[0..n], src[0..n], coeff1)
+}
+
+/// Fused 2-output GF(2^8) multiply-accumulate: simultaneously computes
+/// `dst0[i] ^= coeff0 * src[i]` and `dst1[i] ^= coeff1 * src[i]` in a single pass over `src`.
+/// PUBLIC DATA ONLY — never pass cryptographic secrets.
+@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64)
+pub fun MulAdd2Slice(dst0: Slice[U8], dst1: Slice[U8], src: Slice[U8], coeff0: U8, coeff1: U8) {
+	let n0 = if dst0.Len() < dst1.Len() {
+		dst0.Len()
+	} else {
+		dst1.Len()
+	}
+	let n = if n0 < src.Len() { n0 } else { src.Len() }
+	if n == 0 {
+		return
+	}
+	if coeff0 <= 1u8 || coeff1 <= 1u8 {
+		MulAddSlice(dst0[0..n], src[0..n], coeff0)
+		MulAddSlice(dst1[0..n], src[0..n], coeff1)
+		return
+	}
+	let cOff0 = coeff0 as I64 * 16
+	let cOff1 = coeff1 as I64 * 16
+	fixed (dst0) {
+		fixed (dst1) {
+			fixed (src) {
+				fixed (GF_MUL_LO_TABLES) {
+					fixed (GF_MUL_HI_TABLES) {
+						unsafe {
+							let d0p = dst0.AsPtr()
+							let d1p = dst1.AsPtr()
+							let sp = src.AsPtr()
+							let lo0Ptr = GF_MUL_LO_TABLES.AsPtr() + cOff0
+							let hi0Ptr = GF_MUL_HI_TABLES.AsPtr() + cOff0
+							let lo1Ptr = GF_MUL_LO_TABLES.AsPtr() + cOff1
+							let hi1Ptr = GF_MUL_HI_TABLES.AsPtr() + cOff1
+							// SAFETY: `cOff* <= 255 * 16 = 4080`, tables have 4096 bytes.
+							let loTbl0 = simd.U8x16.Load(lo0Ptr)
+							let hiTbl0 = simd.U8x16.Load(hi0Ptr)
+							let loTbl1 = simd.U8x16.Load(lo1Ptr)
+							let hiTbl1 = simd.U8x16.Load(hi1Ptr)
+							let mask0F = simd.U8x16.Splat(0x0Fu8)
+							var i: I64 = 0
+							// SAFETY: Subtraction guard `n - i >= 32` guarantees all loads/stores stay in [0, n).
+							for n - i >= 32 {
+								let x0 = simd.U8x16.Load(sp + i)
+								let lo0 = x0 & mask0F
+								let hi0 = mem.BitCast[simd.U8x16, simd.I32x4](mem.BitCast[simd.I32x4, simd.U8x16](x0).ShrU(4i32)) & mask0F
+								let p00 = loTbl0.Shuffle(lo0) ^ hiTbl0.Shuffle(hi0)
+								(simd.U8x16.Load(d0p + i) ^ p00).Store(d0p + i)
+								let p01 = loTbl1.Shuffle(lo0) ^ hiTbl1.Shuffle(hi0)
+								(simd.U8x16.Load(d1p + i) ^ p01).Store(d1p + i)
+
+								let x1 = simd.U8x16.Load(sp + i + 16)
+								let lo1 = x1 & mask0F
+								let hi1 = mem.BitCast[simd.U8x16, simd.I32x4](mem.BitCast[simd.I32x4, simd.U8x16](x1).ShrU(4i32)) & mask0F
+								let p10 = loTbl0.Shuffle(lo1) ^ hiTbl0.Shuffle(hi1)
+								(simd.U8x16.Load(d0p + i + 16) ^ p10).Store(d0p + i + 16)
+								let p11 = loTbl1.Shuffle(lo1) ^ hiTbl1.Shuffle(hi1)
+								(simd.U8x16.Load(d1p + i + 16) ^ p11).Store(d1p + i + 16)
+								i += 32
+							}
+							// SAFETY: Subtraction guard `n - i >= 16` guarantees all loads/stores stay in [0, n).
+							for n - i >= 16 {
+								let x = simd.U8x16.Load(sp + i)
+								let lo = x & mask0F
+								let hi = mem.BitCast[simd.U8x16, simd.I32x4](mem.BitCast[simd.I32x4, simd.U8x16](x).ShrU(4i32)) & mask0F
+								let p0 = loTbl0.Shuffle(lo) ^ hiTbl0.Shuffle(hi)
+								(simd.U8x16.Load(d0p + i) ^ p0).Store(d0p + i)
+								let p1 = loTbl1.Shuffle(lo) ^ hiTbl1.Shuffle(hi)
+								(simd.U8x16.Load(d1p + i) ^ p1).Store(d1p + i)
+								i += 16
+							}
+							// SAFETY: Loop guard `i < n` and nibble masks guarantee all accesses stay in-bounds.
+							for i < n {
+								let b = *(sp + i) as I64
+								let loIdx = b & 0x0F
+								let hiIdx = b >> 4
+								*(d0p + i) = *(d0p + i) ^ *(lo0Ptr + loIdx) ^ *(hi0Ptr + hiIdx)
+								*(d1p + i) = *(d1p + i) ^ *(lo1Ptr + loIdx) ^ *(hi1Ptr + hiIdx)
+								i += 1
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64)
+pub fun MulAdd2Slice(dst0: Slice[U8], dst1: Slice[U8], src: Slice[U8], coeff0: U8, coeff1: U8) {
+	let n0 = if dst0.Len() < dst1.Len() {
+		dst0.Len()
+	} else {
+		dst1.Len()
+	}
+	let n = if n0 < src.Len() { n0 } else { src.Len() }
+	if n == 0 {
+		return
+	}
+	MulAddSlice(dst0[0..n], src[0..n], coeff0)
+	MulAddSlice(dst1[0..n], src[0..n], coeff1)
+}
+
+/// Fused 2-source GF(2^8) multiply-accumulate: computes
+/// `dst[i] ^= coeff0 * src0[i] ^ coeff1 * src1[i]` with half the destination memory traffic.
+/// PUBLIC DATA ONLY — never pass cryptographic secrets.
+@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64)
+pub fun MulAdd2SrcSlice(dst: Slice[U8], src0: Slice[U8], src1: Slice[U8], coeff0: U8, coeff1: U8) {
+	let n0 = if dst.Len() < src0.Len() {
+		dst.Len()
+	} else {
+		src0.Len()
+	}
+	let n = if n0 < src1.Len() { n0 } else { src1.Len() }
+	if n == 0 {
+		return
+	}
+	if coeff0 <= 1u8 || coeff1 <= 1u8 {
+		MulAddSlice(dst[0..n], src0[0..n], coeff0)
+		MulAddSlice(dst[0..n], src1[0..n], coeff1)
+		return
+	}
+	let cOff0 = coeff0 as I64 * 16
+	let cOff1 = coeff1 as I64 * 16
+	fixed (dst) {
+		fixed (src0) {
+			fixed (src1) {
+				fixed (GF_MUL_LO_TABLES) {
+					fixed (GF_MUL_HI_TABLES) {
+						unsafe {
+							let dp = dst.AsPtr()
+							let s0p = src0.AsPtr()
+							let s1p = src1.AsPtr()
+							let lo0Ptr = GF_MUL_LO_TABLES.AsPtr() + cOff0
+							let hi0Ptr = GF_MUL_HI_TABLES.AsPtr() + cOff0
+							let lo1Ptr = GF_MUL_LO_TABLES.AsPtr() + cOff1
+							let hi1Ptr = GF_MUL_HI_TABLES.AsPtr() + cOff1
+							// SAFETY: `cOff* <= 255 * 16 = 4080`, tables have 4096 bytes.
+							let loTbl0 = simd.U8x16.Load(lo0Ptr)
+							let hiTbl0 = simd.U8x16.Load(hi0Ptr)
+							let loTbl1 = simd.U8x16.Load(lo1Ptr)
+							let hiTbl1 = simd.U8x16.Load(hi1Ptr)
+							let mask0F = simd.U8x16.Splat(0x0Fu8)
+							var i: I64 = 0
+							// SAFETY: Subtraction guard `n - i >= 16` guarantees all loads/stores stay in [0, n).
+							for n - i >= 16 {
+								let a = simd.U8x16.Load(s0p + i)
+								let loa = a & mask0F
+								let hia = mem.BitCast[simd.U8x16, simd.I32x4](mem.BitCast[simd.I32x4, simd.U8x16](a).ShrU(4i32)) & mask0F
+								let pa = loTbl0.Shuffle(loa) ^ hiTbl0.Shuffle(hia)
+
+								let b = simd.U8x16.Load(s1p + i)
+								let lob = b & mask0F
+								let hib = mem.BitCast[simd.U8x16, simd.I32x4](mem.BitCast[simd.I32x4, simd.U8x16](b).ShrU(4i32)) & mask0F
+								let pb = loTbl1.Shuffle(lob) ^ hiTbl1.Shuffle(hib)
+
+								let d = simd.U8x16.Load(dp + i)
+								(d ^ pa ^ pb).Store(dp + i)
+								i += 16
+							}
+							// SAFETY: Loop guard `i < n` and nibble masks guarantee all accesses stay in-bounds.
+							for i < n {
+								let b0 = *(s0p + i) as I64
+								let b1 = *(s1p + i) as I64
+								let v0 = *(lo0Ptr + (b0 & 0x0F)) ^ *(hi0Ptr + (b0 >> 4))
+								let v1 = *(lo1Ptr + (b1 & 0x0F)) ^ *(hi1Ptr + (b1 >> 4))
+								*(dp + i) = *(dp + i) ^ v0 ^ v1
+								i += 1
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64)
+pub fun MulAdd2SrcSlice(dst: Slice[U8], src0: Slice[U8], src1: Slice[U8], coeff0: U8, coeff1: U8) {
+	let n0 = if dst.Len() < src0.Len() {
+		dst.Len()
+	} else {
+		src0.Len()
+	}
+	let n = if n0 < src1.Len() { n0 } else { src1.Len() }
+	if n == 0 {
+		return
+	}
+	MulAddSlice(dst[0..n], src0[0..n], coeff0)
+	MulAddSlice(dst[0..n], src1[0..n], coeff1)
 }
