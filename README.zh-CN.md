@@ -1,5 +1,7 @@
 # erasure
 
+[English](README.md) | 简体中文
+
 纯 Lin 零 GC SIMD `GF(2^8)` Reed-Solomon（`k + m`）纠删码与低延迟包级前向纠错（FEC）单库。零外部依赖，兼容原生（`x86_64` / `aarch64`）、`wasm32-wasi`、`js-none` 与 `--bare` 裸机目标。
 
 > **安全警告：** `gf256` 使用预计算 `.rodata` 查找表与半字节拆分 `U8x16.Shuffle`（`TBL`/`PSHUFB`）查表加速，**并非常数时间实现**。本库仅用于公开纠删码数据流与 FEC 报文，**严禁**用于任何密码学密钥或秘密数据。

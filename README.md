@@ -1,5 +1,7 @@
 # erasure
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin zero-GC SIMD `GF(2^8)` Reed-Solomon (`k + m`) erasure coding and low-latency packet-level forward error correction (FEC) library. Zero external dependencies, compatible with native (`x86_64` / `aarch64`), `wasm32-wasi`, `js-none`, and `--bare` targets.
 
 > **Security Warning:** `gf256` uses precomputed `.rodata` lookup tables and nibble-split `U8x16.Shuffle` (`TBL`/`PSHUFB`) tables that are **not constant-time**. This library is strictly for public erasure-coded data streams and FEC packets. **Never** use it with cryptographic keys or secret values.
