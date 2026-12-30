@@ -500,8 +500,8 @@ fun BytesEqual(a: Slice[U8], b: Slice[U8]) -> Bool {
 	}
 	fixed (a) {
 		fixed (b) {
+			// SAFETY: Both slices are pinned and have identical length `n`.
 			unsafe {
-				// SAFETY: Both slices are pinned and have identical length `n`.
 				mem.Equal(a.AsPtr(), b.AsPtr(), n)
 			}
 		}

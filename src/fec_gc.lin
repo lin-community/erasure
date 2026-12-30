@@ -17,8 +17,8 @@ fun CopyBytes(dst: Slice[U8], src: Slice[U8]) {
 	}
 	fixed (dst) {
 		fixed (src) {
+			// SAFETY: `n <= min(dst.Len(), src.Len())`; `Move` handles overlap safely.
 			unsafe {
-				// SAFETY: `n <= min(dst.Len(), src.Len())`; `Move` handles overlap safely.
 				mem.Move(dst.AsPtr(), src.AsPtr(), n)
 			}
 		}

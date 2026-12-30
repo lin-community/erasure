@@ -135,11 +135,11 @@ pub fun XorSlice(dst: Slice[U8], src: Slice[U8]) {
 	}
 	fixed (dst) {
 		fixed (src) {
+			// SAFETY: Both slices are pinned by `fixed`; loop guards keep all accesses in `[0, n)`.
 			unsafe {
 				let dp = dst.AsPtr()
 				let sp = src.AsPtr()
 				var i: I64 = 0
-				// SAFETY: Subtraction guard `n - i >= 64` guarantees all 4x16B loads/stores stay in [0, n).
 				for n - i >= 64 {
 					(simd.U8x16.Load(dp + i) ^ simd.U8x16.Load(sp + i)).Store(dp + i)
 					(simd.U8x16.Load(dp + i + 16) ^ simd.U8x16.Load(sp + i + 16)).Store(dp + i + 16)
@@ -205,12 +205,12 @@ pub fun MulAddSlice(dst: Slice[U8], src: Slice[U8], coeff: U8) {
 		fixed (src) {
 			fixed (GF_MUL_LO_TABLES) {
 				fixed (GF_MUL_HI_TABLES) {
+					// SAFETY: All slices pinned; `cOff <= 4080` in 4096-byte tables; loop guards keep reads/writes in `[0, n)`.
 					unsafe {
 						let dp = dst.AsPtr()
 						let sp = src.AsPtr()
 						let loPtr = GF_MUL_LO_TABLES.AsPtr() + cOff
 						let hiPtr = GF_MUL_HI_TABLES.AsPtr() + cOff
-						// SAFETY: `cOff <= 255 * 16 = 4080`, tables have 4096 bytes, so 16-byte load is in-bounds.
 						let loTbl = simd.U8x16.Load(loPtr)
 						let hiTbl = simd.U8x16.Load(hiPtr)
 						let mask0F = simd.U8x16.Splat(0x0Fu8)
@@ -293,8 +293,8 @@ pub fun MulSlice(dst: Slice[U8], src: Slice[U8], coeff: U8) {
 	}
 	if coeff == 0u8 {
 		fixed (dst) {
+			// SAFETY: `n <= dst.Len()`.
 			unsafe {
-				// SAFETY: `n <= dst.Len()`.
 				mem.Zero(dst.AsPtr(), n)
 			}
 		}
@@ -303,8 +303,8 @@ pub fun MulSlice(dst: Slice[U8], src: Slice[U8], coeff: U8) {
 	if coeff == 1u8 {
 		fixed (dst) {
 			fixed (src) {
+				// SAFETY: `n <= min(dst.Len(), src.Len())`; `Move` handles potential overlap safely.
 				unsafe {
-					// SAFETY: `n <= min(dst.Len(), src.Len())`; `Move` handles potential overlap safely.
 					mem.Move(dst.AsPtr(), src.AsPtr(), n)
 				}
 			}
@@ -316,12 +316,12 @@ pub fun MulSlice(dst: Slice[U8], src: Slice[U8], coeff: U8) {
 		fixed (src) {
 			fixed (GF_MUL_LO_TABLES) {
 				fixed (GF_MUL_HI_TABLES) {
+					// SAFETY: All slices pinned; `cOff <= 4080` in 4096-byte tables; loop guards keep reads/writes in `[0, n)`.
 					unsafe {
 						let dp = dst.AsPtr()
 						let sp = src.AsPtr()
 						let loPtr = GF_MUL_LO_TABLES.AsPtr() + cOff
 						let hiPtr = GF_MUL_HI_TABLES.AsPtr() + cOff
-						// SAFETY: `cOff <= 255 * 16 = 4080`, tables have 4096 bytes, so 16-byte load is in-bounds.
 						let loTbl = simd.U8x16.Load(loPtr)
 						let hiTbl = simd.U8x16.Load(hiPtr)
 						let mask0F = simd.U8x16.Splat(0x0Fu8)
@@ -422,6 +422,7 @@ pub fun Mul2Slice(dst0: Slice[U8], dst1: Slice[U8], src: Slice[U8], coeff0: U8, 
 			fixed (src) {
 				fixed (GF_MUL_LO_TABLES) {
 					fixed (GF_MUL_HI_TABLES) {
+						// SAFETY: All slices pinned; `cOff* <= 4080` in 4096-byte tables; loop guards keep reads/writes in `[0, n)`.
 						unsafe {
 							let d0p = dst0.AsPtr()
 							let d1p = dst1.AsPtr()
@@ -430,7 +431,6 @@ pub fun Mul2Slice(dst0: Slice[U8], dst1: Slice[U8], src: Slice[U8], coeff0: U8, 
 							let hi0Ptr = GF_MUL_HI_TABLES.AsPtr() + cOff0
 							let lo1Ptr = GF_MUL_LO_TABLES.AsPtr() + cOff1
 							let hi1Ptr = GF_MUL_HI_TABLES.AsPtr() + cOff1
-							// SAFETY: `cOff* <= 255 * 16 = 4080`, tables have 4096 bytes.
 							let loTbl0 = simd.U8x16.Load(lo0Ptr)
 							let hiTbl0 = simd.U8x16.Load(hi0Ptr)
 							let loTbl1 = simd.U8x16.Load(lo1Ptr)
@@ -519,6 +519,7 @@ pub fun MulAdd2Slice(dst0: Slice[U8], dst1: Slice[U8], src: Slice[U8], coeff0: U
 			fixed (src) {
 				fixed (GF_MUL_LO_TABLES) {
 					fixed (GF_MUL_HI_TABLES) {
+						// SAFETY: All slices pinned; `cOff* <= 4080` in 4096-byte tables; loop guards keep reads/writes in `[0, n)`.
 						unsafe {
 							let d0p = dst0.AsPtr()
 							let d1p = dst1.AsPtr()
@@ -527,7 +528,6 @@ pub fun MulAdd2Slice(dst0: Slice[U8], dst1: Slice[U8], src: Slice[U8], coeff0: U
 							let hi0Ptr = GF_MUL_HI_TABLES.AsPtr() + cOff0
 							let lo1Ptr = GF_MUL_LO_TABLES.AsPtr() + cOff1
 							let hi1Ptr = GF_MUL_HI_TABLES.AsPtr() + cOff1
-							// SAFETY: `cOff* <= 255 * 16 = 4080`, tables have 4096 bytes.
 							let loTbl0 = simd.U8x16.Load(lo0Ptr)
 							let hiTbl0 = simd.U8x16.Load(hi0Ptr)
 							let loTbl1 = simd.U8x16.Load(lo1Ptr)
@@ -622,6 +622,7 @@ pub fun MulAdd2SrcSlice(dst: Slice[U8], src0: Slice[U8], src1: Slice[U8], coeff0
 			fixed (src1) {
 				fixed (GF_MUL_LO_TABLES) {
 					fixed (GF_MUL_HI_TABLES) {
+						// SAFETY: All slices pinned; `cOff* <= 4080` in 4096-byte tables; loop guards keep reads/writes in `[0, n)`.
 						unsafe {
 							let dp = dst.AsPtr()
 							let s0p = src0.AsPtr()
@@ -630,7 +631,6 @@ pub fun MulAdd2SrcSlice(dst: Slice[U8], src0: Slice[U8], src1: Slice[U8], coeff0
 							let hi0Ptr = GF_MUL_HI_TABLES.AsPtr() + cOff0
 							let lo1Ptr = GF_MUL_LO_TABLES.AsPtr() + cOff1
 							let hi1Ptr = GF_MUL_HI_TABLES.AsPtr() + cOff1
-							// SAFETY: `cOff* <= 255 * 16 = 4080`, tables have 4096 bytes.
 							let loTbl0 = simd.U8x16.Load(lo0Ptr)
 							let hiTbl0 = simd.U8x16.Load(hi0Ptr)
 							let loTbl1 = simd.U8x16.Load(lo1Ptr)
